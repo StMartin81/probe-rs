@@ -623,6 +623,92 @@ mod test {
         })
     }
 
+    #[test_case(0x1000, "direct"; "concrete DIE")]
+    #[test_case(0x2004, "abstract"; "cross-unit abstract origin")]
+    #[test_case(0x2010, "specified"; "cross-unit specification of abstract origin")]
+    fn stack_frame_indexed_function_name(address: u64, expected: &str) {
+        use gimli::{Dwarf, RunTimeEndian, SectionId};
+        use probe_rs::Endian;
+        use std::sync::Arc;
+
+        use super::{DwarfReader, UnitInfo};
+
+        // Encode the forms explicitly: gimli's writer does not emit DW_FORM_strx2.
+        let abbrev: &[u8] = &[
+            1, 0x11, 1, 0x72, 0x17, 0, 0, // compile_unit: str_offsets_base (sec_offset)
+            // subprogram: name (strx2), low/high_pc
+            2, 0x2e, 0, 0x03, 0x26, 0x11, 0x01, 0x12, 0x06, 0, 0,
+            // subprogram with children: name (string), low/high_pc
+            3, 0x2e, 1, 0x03, 0x08, 0x11, 0x01, 0x12, 0x06, 0, 0,
+            // inlined_subroutine: low/high_pc, abstract_origin (ref_addr)
+            4, 0x1d, 0, 0x11, 0x01, 0x12, 0x06, 0x31, 0x10, 0, 0,
+            // abstract subprogram: inline (data1), name (strx2)
+            5, 0x2e, 0, 0x20, 0x0b, 0x03, 0x26, 0, 0,
+            // abstract subprogram: inline (data1), specification (ref_addr), name (strx2)
+            6, 0x2e, 0, 0x20, 0x0b, 0x47, 0x10, 0x03, 0x26, 0, 0,
+            // declaration: declaration (flag_present), name (strx2)
+            7, 0x2e, 0, 0x3c, 0x19, 0x03, 0x26, 0, 0, // end abbreviations
+            0,
+        ];
+        let info: &[u8] = &[
+            // DWARF 5, DWARF32, little-endian, 4-byte addresses.
+            67, 0, 0, 0, 5, 0, 1, 4, 0, 0, 0, 0, // concrete CU header
+            1, 8, 0, 0, 0, // base 8
+            2, 0, 0, 0, 0x10, 0, 0, 4, 0, 0, 0, // indexed name 0 at 0x1000
+            3, b'o', b'u', b't', b'e', b'r', 0, 0, 0x20, 0, 0, 32, 0, 0, 0, // outer at 0x2000
+            4, 4, 0x20, 0, 0, 4, 0, 0, 0, 88, 0, 0, 0, // inline at 0x2004 -> abstract
+            4, 16, 0x20, 0, 0, 4, 0, 0, 0, 92, 0, 0,
+            0, // inline at 0x2010 -> second abstract DIE
+            0, 0, // end children of outer and CU
+            26, 0, 0, 0, 5, 0, 1, 4, 0, 0, 0, 0, // abstract CU header
+            1, 20, 0, 0, 0, // base 20
+            5, 1, 0, 0, // offset 88: inlined, indexed name 0
+            6, 1, 118, 0, 0, 0, 0,
+            0, // offset 92: inlined, specification reference, indexed name 0
+            0, // end children of CU
+            17, 0, 0, 0, 5, 0, 1, 4, 0, 0, 0, 0, // specification CU header
+            1, 32, 0, 0, 0, // base 32
+            7, 0, 0, // offset 118: indexed name 0
+            0, // end children of CU
+        ];
+        // Index zero names a different string in every CU, so using the wrong CU
+        // yields a valid but incorrect name (including when following a specification).
+        let offsets: &[u8] = &[
+            8, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, // concrete CU contribution
+            8, 0, 0, 0, 5, 0, 0, 0, 7, 0, 0, 0, // abstract CU contribution
+            8, 0, 0, 0, 5, 0, 0, 0, 16, 0, 0, 0, // specification CU contribution
+        ];
+        let mut debug_info = DebugInfo::empty(Endian::Little);
+        debug_info.dwarf = Dwarf::load(|section| {
+            let data = match section {
+                SectionId::DebugAbbrev => abbrev,
+                SectionId::DebugInfo => info,
+                SectionId::DebugStr => b"direct\0abstract\0specified\0",
+                SectionId::DebugStrOffsets => offsets,
+                _ => &[],
+            };
+            Ok::<_, gimli::Error>(DwarfReader::new(Arc::from(data), RunTimeEndian::Little))
+        })
+        .unwrap();
+        let mut units = debug_info.dwarf.units();
+        while let Some(header) = units.next().unwrap() {
+            let unit = debug_info.dwarf.unit(header).unwrap();
+            debug_info
+                .unit_infos
+                .push(UnitInfo::new(unit, &debug_info.dwarf));
+        }
+
+        let frames = debug_info
+            .get_stackframe_info(
+                &mut MockMemory::new(),
+                address,
+                None,
+                &DebugRegisters(vec![]),
+            )
+            .unwrap();
+        assert_eq!(frames.last().unwrap().function_name, expected);
+    }
+
     #[test]
     fn unwinding_first_instruction_after_exception() {
         let debug_info = load_test_elf_as_debug_info("exceptions");
