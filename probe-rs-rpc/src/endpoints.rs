@@ -41,7 +41,8 @@ use crate::rtt_client::{
     RttChannelRequest, RttChannelsResponse, RttDownRequest, RttDownResponse,
 };
 use crate::stack_trace::{
-    LoadDebugInfoRequest, LoadDebugInfoResponse, TakeRichStackTraceRequest,
+    FinishDebugInfoUpdateRequest, LoadDebugInfoRequest, LoadDebugInfoResponse,
+    LoadSymbolFilesRequest, LoadSymbolFilesResponse, TakeRichStackTraceRequest,
     TakeRichStackTraceResponse, TakeStackTraceRequest, TakeStackTraceResponse,
 };
 use crate::test::{
@@ -101,6 +102,9 @@ endpoints! {
     | SetVariableEndpoint        | SetVariableRequest        | SetVariableResponse        | "stack_trace/set_variable" |
 
     | LoadDebugInfoEndpoint            | LoadDebugInfoRequest            | LoadDebugInfoResponse            | "debug_state/load_debug_info"            |
+    | PrepareDebugInfoUpdateEndpoint   | LoadDebugInfoRequest            | LoadDebugInfoResponse            | "debug_state/prepare_debug_info_update"  |
+    | FinishDebugInfoUpdateEndpoint    | FinishDebugInfoUpdateRequest    | LoadDebugInfoResponse            | "debug_state/finish_debug_info_update"   |
+    | LoadSymbolFilesEndpoint          | LoadSymbolFilesRequest          | LoadSymbolFilesResponse          | "debug_state/load_symbol_files"          |
     | ResolveSourceBreakpointsEndpoint | ResolveSourceBreakpointsRequest | ResolveSourceBreakpointsResponse | "debug_state/resolve_source_breakpoints" |
     | ResolveSourceLocationsEndpoint   | ResolveSourceLocationsRequest   | ResolveSourceLocationsResponse   | "debug_state/resolve_source_locations"   |
     | ClearCoreDebugStateEndpoint      | ClearCoreDebugStateRequest      | NoResponse                       | "debug_state/clear_core"                 |

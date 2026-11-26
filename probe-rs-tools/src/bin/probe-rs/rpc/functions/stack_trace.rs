@@ -4,13 +4,25 @@ use probe_rs_debug::{
     DebugInfo, DebugInfoSet, DebugRegisters, StackFrame, exception_handler_for_core,
 };
 use probe_rs_rpc::stack_trace::{
-    LoadDebugInfoRequest, LoadDebugInfoResponse, RichStackTrace, RichStackTraceFrame,
+    FinishDebugInfoUpdateRequest, LoadDebugInfoRequest, LoadDebugInfoResponse,
+    LoadSymbolFilesRequest, LoadSymbolFilesResponse, RichStackTrace, RichStackTraceFrame,
     RichStackTraces, SourceLocation, StackTrace, StackTraceFrame, StackTraces,
     TakeRichStackTraceRequest, TakeRichStackTraceResponse, TakeStackTraceRequest,
     TakeStackTraceResponse, WireDebugRegister,
 };
 
+use crate::rpc::debug_state::ServerDebugState;
 use crate::rpc::functions::{RpcContext, convert::lift};
+
+fn load_primary(
+    state: &ServerDebugState,
+    path: &std::path::Path,
+) -> Result<DebugInfoSet, probe_rs_debug::DebugError> {
+    match (&state.debug_info, state.symbol_core) {
+        (Some(current), Some(_)) => current.with_primary(path),
+        _ => DebugInfo::from_file(path).map(DebugInfoSet::single),
+    }
+}
 
 /// Eagerly load and cache the authoritative server-side [`DebugInfoSet`] for a
 /// session, keyed by `sessid`, so consumers can resolve source locations
@@ -25,9 +37,63 @@ pub async fn load_debug_info(
     request: LoadDebugInfoRequest,
 ) -> LoadDebugInfoResponse {
     let path = request.path.checked(ctx)?;
-    let debug_info = DebugInfo::from_file(path).map_err(|e| e.to_string())?;
     ctx.with_server_debug_state_mut(request.sessid, |state| {
-        state.replace_debug_info(DebugInfoSet::single(debug_info));
+        let info = load_primary(state, path).map_err(|e| e.to_string())?;
+        state.replace_debug_info(info, state.symbol_core);
+        Ok(())
+    })
+    .await
+}
+
+pub async fn prepare_debug_info_update(
+    ctx: &mut RpcContext,
+    _header: VarHeader,
+    request: LoadDebugInfoRequest,
+) -> LoadDebugInfoResponse {
+    let path = request.path.checked(ctx);
+    ctx.with_server_debug_state_mut(request.sessid, |state| {
+        state.prepared_debug_info = None;
+        state.prepared_debug_info = Some(load_primary(state, path?).map_err(|e| e.to_string())?);
+        Ok(())
+    })
+    .await
+}
+
+pub async fn finish_debug_info_update(
+    ctx: &mut RpcContext,
+    _header: VarHeader,
+    request: FinishDebugInfoUpdateRequest,
+) -> LoadDebugInfoResponse {
+    ctx.with_server_debug_state_mut(request.sessid, |state| {
+        let prepared = state.prepared_debug_info.take();
+        if request.publish {
+            let prepared = prepared.ok_or("No prepared debug info update")?;
+            state.replace_debug_info(prepared, state.symbol_core);
+        }
+        Ok(())
+    })
+    .await
+}
+
+pub async fn load_symbol_files(
+    ctx: &mut RpcContext,
+    _header: VarHeader,
+    request: LoadSymbolFilesRequest,
+) -> LoadSymbolFilesResponse {
+    let primary = request
+        .primary
+        .as_ref()
+        .map(|path| path.checked(ctx))
+        .transpose()?;
+    let paths = request
+        .paths
+        .iter()
+        .map(|path| path.checked(ctx).map(std::path::Path::to_path_buf))
+        .collect::<Result<Vec<_>, _>>()?;
+    let debug_info =
+        DebugInfoSet::from_files(primary, &paths).map_err(|error| error.to_string())?;
+    ctx.with_server_debug_state_mut(request.sessid, |state| {
+        state.replace_debug_info(debug_info, Some(request.core as usize));
     })
     .await;
     Ok(())
@@ -123,8 +189,10 @@ pub async fn take_rich_stack_trace(
     _header: VarHeader,
     request: TakeRichStackTraceRequest,
 ) -> TakeRichStackTraceResponse {
-    let debug_info = ctx
-        .with_server_debug_state(request.sessid, |state| state.debug_info.clone())
+    let (debug_info, symbol_core) = ctx
+        .with_server_debug_state(request.sessid, |state| {
+            (state.debug_info.clone(), state.symbol_core)
+        })
         .await;
 
     let mut session = ctx.session(request.sessid).await;
@@ -147,7 +215,9 @@ pub async fn take_rich_stack_trace(
             let stack_frames = unwind_core(
                 &mut core,
                 core_type,
-                debug_info.as_deref(),
+                debug_info
+                    .as_deref()
+                    .filter(|_| symbol_core.is_none_or(|owner| owner == idx)),
                 request.stack_frame_limit as usize,
             )?;
             let rich_frames = stack_frames

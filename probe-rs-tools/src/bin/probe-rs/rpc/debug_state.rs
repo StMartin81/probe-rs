@@ -13,6 +13,8 @@ pub struct ServerDebugState {
     /// without a program binary. Callers that need DWARF must degrade
     /// gracefully; SVD and semihosting state do not depend on it.
     pub debug_info: Option<Arc<DebugInfoSet>>,
+    pub prepared_debug_info: Option<DebugInfoSet>,
+    pub symbol_core: Option<usize>,
     pub per_core: HashMap<usize, CoreDebugState>,
     /// Per-core semihosting file state, owned server-side so that semihosting
     /// file I/O happens next to the target. Decoupled from [`Self::per_core`]
@@ -50,10 +52,20 @@ impl ServerDebugState {
     ///
     /// SVD variables and semihosting handles are independent of the program
     /// binary, so they intentionally survive a debug-info reload.
-    pub fn replace_debug_info(&mut self, debug_info: DebugInfoSet) {
+    pub fn replace_debug_info(&mut self, debug_info: DebugInfoSet, symbol_core: Option<usize>) {
         self.debug_info = Some(Arc::new(debug_info));
+        self.prepared_debug_info = None;
+        self.symbol_core = symbol_core;
         for core_state in self.per_core.values_mut() {
             core_state.clear_dwarf_derived_state();
+        }
+    }
+
+    pub fn debug_info_for_core(&self, core: usize) -> Option<Arc<DebugInfoSet>> {
+        if self.symbol_core.is_none_or(|owner| owner == core) {
+            self.debug_info.clone()
+        } else {
+            None
         }
     }
 
@@ -124,7 +136,7 @@ mod tests {
 
     fn state_with_debug_info() -> ServerDebugState {
         let mut state = ServerDebugState::default();
-        state.replace_debug_info(DebugInfoSet::single(test_debug_info()));
+        state.replace_debug_info(DebugInfoSet::single(test_debug_info()), None);
         state
     }
 
@@ -159,7 +171,7 @@ mod tests {
         );
         state.semihosting_state(0);
 
-        state.replace_debug_info(DebugInfoSet::single(test_debug_info()));
+        state.replace_debug_info(DebugInfoSet::single(test_debug_info()), None);
 
         assert!(!Arc::ptr_eq(
             &old_debug_info,

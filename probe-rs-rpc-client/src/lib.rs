@@ -76,8 +76,8 @@ use probe_rs_rpc::rtt_client::{
 use probe_rs_rpc::rtt_config::RttChannelConfig;
 use probe_rs_rpc::semihosting_options::SemihostingOptions;
 use probe_rs_rpc::stack_trace::{
-    LoadDebugInfoRequest, RichStackTraces, StackTraces, TakeRichStackTraceRequest,
-    TakeStackTraceRequest,
+    FinishDebugInfoUpdateRequest, LoadDebugInfoRequest, LoadSymbolFilesRequest, RichStackTraces,
+    StackTraces, TakeRichStackTraceRequest, TakeStackTraceRequest,
 };
 use probe_rs_rpc::test::{
     ListTestsRequest, RunTestRequest, Test, TestKickoffRequest, TestResult, Tests,
@@ -93,12 +93,13 @@ use probe_rs_rpc::{
     CoreReadRegistersEndpoint, CoreRunEndpoint, CoreSetHwBpsEndpoint, CoreStatusEndpoint,
     CoreStepEndpoint, CoreWriteRegEndpoint, CoresStatusEndpoint, CreateRttClientEndpoint,
     CreateTempFileEndpoint, DisassembleEndpoint, EraseAllEndpoint, EraseRangeEndpoint,
-    EvaluateEndpoint, FlashEndpoint, GetRttChannelsEndpoint, HaltCoresEndpoint,
-    HandleSemihostingEndpoint, ListChipFamiliesEndpoint, ListProbesEndpoint, ListTestsEndpoint,
-    LoadChipFamilyEndpoint, LoadDebugInfoEndpoint, LoadRegionEndpoint, LoadSvdEndpoint,
-    MonitorEndpoint, NewFlashLoaderEndpoint, PollRttUpEndpoint, ProgressEventTopic,
-    ReadBytesEndpoint, ReadMemory8Endpoint, ReadMemory16Endpoint, ReadMemory32Endpoint,
-    ReadMemory64Endpoint, ResetCoreAndHaltEndpoint, ResetCoreEndpoint, ResetTargetEndpoint,
+    EvaluateEndpoint, FinishDebugInfoUpdateEndpoint, FlashEndpoint, GetRttChannelsEndpoint,
+    HaltCoresEndpoint, HandleSemihostingEndpoint, ListChipFamiliesEndpoint, ListProbesEndpoint,
+    ListTestsEndpoint, LoadChipFamilyEndpoint, LoadDebugInfoEndpoint, LoadRegionEndpoint,
+    LoadSvdEndpoint, LoadSymbolFilesEndpoint, MonitorEndpoint, NewFlashLoaderEndpoint,
+    PollRttUpEndpoint, PrepareDebugInfoUpdateEndpoint, ProgressEventTopic, ReadBytesEndpoint,
+    ReadMemory8Endpoint, ReadMemory16Endpoint, ReadMemory32Endpoint, ReadMemory64Endpoint,
+    ResetCoreAndHaltEndpoint, ResetCoreEndpoint, ResetTargetEndpoint,
     ResolveSourceBreakpointsEndpoint, ResolveSourceLocationsEndpoint, ResumeCoresEndpoint,
     RpcError, RpcResult, RttDownEndpoint, RttTopic, RunTestEndpoint, ScopesEndpoint,
     SelectProbeEndpoint, SemihostingTopic, SerialTopic, SerialWriteEndpoint, SetVariableEndpoint,
@@ -678,6 +679,14 @@ impl RpcClient {
     /// local session, where the returned hash is the caller's only way to tell
     /// whether the contents changed since a previous resolve.
     pub async fn resolve_upload(&self, src_path: &Path) -> Result<ResolvedUpload, ClientError> {
+        self.resolve_upload_inner(src_path, false).await
+    }
+
+    async fn resolve_upload_inner(
+        &self,
+        src_path: &Path,
+        snapshot: bool,
+    ) -> Result<ResolvedUpload, ClientError> {
         let src_path = src_path
             .canonicalize()
             .unwrap_or_else(|_| src_path.to_path_buf());
@@ -687,7 +696,7 @@ impl RpcClient {
             .map_err(|e| ClientError::FileRead(src_path.clone(), e))?;
         let content_hash = ContentHash::from_bytes(&data);
 
-        if self.is_localhost {
+        if self.is_localhost && !snapshot {
             return Ok(ResolvedUpload {
                 remote_path: local_server_path(&src_path),
                 canonical_path: src_path,
@@ -1267,6 +1276,56 @@ impl SessionInterface {
             .send_resp::<LoadDebugInfoEndpoint, _>(&LoadDebugInfoRequest {
                 sessid: self.sessid,
                 path: upload.server_path().clone(),
+            })
+            .await
+    }
+
+    /// Upload immutable bytes even for local RPC, and stage their debug information.
+    pub async fn prepare_debug_info_update(
+        &self,
+        path: &Path,
+    ) -> Result<ResolvedUpload, ClientError> {
+        let upload = self.client.resolve_upload_inner(path, true).await?;
+        self.client
+            .send_resp::<PrepareDebugInfoUpdateEndpoint, _>(&LoadDebugInfoRequest {
+                sessid: self.sessid,
+                path: upload.server_path().clone(),
+            })
+            .await?;
+        Ok(upload)
+    }
+
+    /// Publish or discard the staged debug information without reopening the file.
+    pub async fn finish_debug_info_update(&self, publish: bool) -> Result<(), ClientError> {
+        self.client
+            .send_resp::<FinishDebugInfoUpdateEndpoint, _>(&FinishDebugInfoUpdateRequest {
+                sessid: self.sessid,
+                publish,
+            })
+            .await
+    }
+
+    /// Upload the symbol files and publish the complete set in one RPC.
+    pub async fn load_symbol_files(
+        &self,
+        core: u32,
+        primary: Option<&Path>,
+        files: &[PathBuf],
+    ) -> Result<(), ClientError> {
+        let primary = match primary {
+            Some(path) => Some(self.client.upload_file(path).await?),
+            None => None,
+        };
+        let mut paths = Vec::with_capacity(files.len());
+        for file in files {
+            paths.push(self.client.upload_file(file).await?);
+        }
+        self.client
+            .send_resp::<LoadSymbolFilesEndpoint, _>(&LoadSymbolFilesRequest {
+                sessid: self.sessid,
+                core,
+                primary,
+                paths,
             })
             .await
     }

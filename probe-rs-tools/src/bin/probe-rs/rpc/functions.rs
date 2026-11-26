@@ -33,7 +33,10 @@ use crate::rpc::{
             clean_up_rtt, clear_rtt_control_block, create_rtt_client, get_rtt_channels,
             poll_rtt_up, write_rtt_down,
         },
-        stack_trace::{load_debug_info, take_rich_stack_trace, take_stack_trace},
+        stack_trace::{
+            finish_debug_info_update, load_debug_info, load_symbol_files,
+            prepare_debug_info_update, take_rich_stack_trace, take_stack_trace,
+        },
         test::{list_tests, run_test, test_kickoff},
     },
 };
@@ -540,6 +543,9 @@ postcard_rpc::define_dispatch! {
         | TakeStackTraceEndpoint           | async | take_stack_trace           |
         | TakeRichStackTraceEndpoint       | async | take_rich_stack_trace      |
         | LoadDebugInfoEndpoint            | async | load_debug_info            |
+        | PrepareDebugInfoUpdateEndpoint   | async | prepare_debug_info_update   |
+        | FinishDebugInfoUpdateEndpoint    | async | finish_debug_info_update    |
+        | LoadSymbolFilesEndpoint          | async | load_symbol_files          |
         | ResolveSourceBreakpointsEndpoint | async | resolve_source_breakpoints |
         | ResolveSourceLocationsEndpoint   | async | resolve_source_locations   |
         | ScopesEndpoint                   | async | debug_scopes               |
@@ -828,7 +834,6 @@ mod tests {
         assert!(check_file_access(&state, HostFiles::Allow, "/etc/passwd").is_ok());
     }
 
-    #[cfg(feature = "remote")]
     mod uploads {
         use super::*;
         use postcard_rpc::{
@@ -841,7 +846,10 @@ mod tests {
             file::ServerPath,
             flash::BuildRequest,
             format::FormatOptions,
-            stack_trace::{LoadDebugInfoRequest, TakeStackTraceRequest},
+            stack_trace::{
+                FinishDebugInfoUpdateRequest, LoadDebugInfoRequest, LoadSymbolFilesRequest,
+                TakeStackTraceRequest,
+            },
         };
 
         fn remote_context() -> RpcContext {
@@ -904,10 +912,128 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn symbol_sets_are_replaced_and_prepared_primary_updates_are_explicit() {
+            let mut ctx = RpcContext::with_lister(
+                Arc::new(LimitedLister::new(ProbeAccess::All)),
+                Arc::new(ProbeBroker::new()),
+                HostFiles::Allow,
+            );
+            let sessid = Key::new();
+            let fixture = |name| {
+                ServerPath::new(format!(
+                    "{}/../probe-rs-debug/tests/debug-unwind-tests/{name}",
+                    env!("CARGO_MANIFEST_DIR")
+                ))
+            };
+            let first = fixture("nRF52833_xxAA_full_unwind.elf");
+            let second = fixture("RP2040_full_unwind.elf");
+            let symbols = |core, path: &ServerPath| LoadSymbolFilesRequest {
+                sessid,
+                core,
+                primary: None,
+                paths: vec![path.clone()],
+            };
+            let primary = |path: &ServerPath| LoadDebugInfoRequest {
+                sessid,
+                path: path.clone(),
+            };
+            let finish = |publish| FinishDebugInfoUpdateRequest { sessid, publish };
+            let current = async |ctx: &RpcContext, owner, other| {
+                ctx.with_server_debug_state(sessid, |state| {
+                    assert!(state.debug_info_for_core(other).is_none());
+                    state.debug_info_for_core(owner).unwrap()
+                })
+                .await
+            };
+
+            stack_trace::load_symbol_files(&mut ctx, header(), symbols(0, &first))
+                .await
+                .unwrap();
+            let original = current(&ctx, 0, 1).await;
+            assert!(original.at_address(0x25c).is_some());
+            assert!(original.at_address(0x10000388).is_none());
+
+            stack_trace::prepare_debug_info_update(&mut ctx, header(), primary(&second))
+                .await
+                .unwrap();
+            assert!(Arc::ptr_eq(&original, &current(&ctx, 0, 1).await));
+            stack_trace::finish_debug_info_update(&mut ctx, header(), finish(false))
+                .await
+                .unwrap();
+            assert!(Arc::ptr_eq(&original, &current(&ctx, 0, 1).await));
+            assert!(
+                stack_trace::finish_debug_info_update(&mut ctx, header(), finish(true))
+                    .await
+                    .is_err()
+            );
+
+            stack_trace::prepare_debug_info_update(&mut ctx, header(), primary(&second))
+                .await
+                .unwrap();
+            stack_trace::finish_debug_info_update(&mut ctx, header(), finish(true))
+                .await
+                .unwrap();
+            let published = current(&ctx, 0, 1).await;
+            assert!(published.at_address(0x25c).is_some());
+            assert!(published.at_address(0x10000388).is_some());
+            assert!(
+                stack_trace::prepare_debug_info_update(&mut ctx, header(), primary(&first))
+                    .await
+                    .is_err()
+            );
+            assert!(Arc::ptr_eq(&published, &current(&ctx, 0, 1).await));
+
+            stack_trace::prepare_debug_info_update(&mut ctx, header(), primary(&second))
+                .await
+                .unwrap();
+            stack_trace::load_symbol_files(&mut ctx, header(), symbols(1, &second))
+                .await
+                .unwrap();
+            assert!(
+                stack_trace::finish_debug_info_update(&mut ctx, header(), finish(true))
+                    .await
+                    .is_err()
+            );
+            let replacement = current(&ctx, 1, 0).await;
+            assert!(replacement.at_address(0x25c).is_none());
+            assert!(replacement.at_address(0x10000388).is_some());
+        }
+
+        #[tokio::test]
         async fn every_endpoint_that_opens_a_file_checks_it() {
             let mut ctx = remote_context();
             let own = upload(&mut ctx).await;
             let other = upload(&mut remote_context()).await;
+
+            assert!(is_refused(
+                stack_trace::prepare_debug_info_update(
+                    &mut ctx,
+                    header(),
+                    load_debug_info_request(other.clone())
+                )
+                .await
+            ));
+
+            let symbols = LoadSymbolFilesRequest {
+                sessid: Key::new(),
+                core: 0,
+                primary: None,
+                // An invalid but owned ELF comes first: authorization must finish before parsing.
+                paths: vec![own.clone(), other.clone()],
+            };
+            assert!(is_refused(
+                stack_trace::load_symbol_files(&mut ctx, header(), symbols).await
+            ));
+
+            let symbols = LoadSymbolFilesRequest {
+                sessid: Key::new(),
+                core: 0,
+                primary: Some(other.clone()),
+                paths: vec![own.clone()],
+            };
+            assert!(is_refused(
+                stack_trace::load_symbol_files(&mut ctx, header(), symbols).await
+            ));
 
             let stack_trace = TakeStackTraceRequest {
                 sessid: Key::new(),

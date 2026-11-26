@@ -95,6 +95,24 @@ pub struct LoadDebugInfoRequest {
 
 pub type LoadDebugInfoResponse = NoResponse;
 
+/// Complete a staged primary-symbol update after the flash attempt.
+#[derive(Serialize, Deserialize, Schema)]
+pub struct FinishDebugInfoUpdateRequest {
+    pub sessid: Key<Session>,
+    pub publish: bool,
+}
+
+/// Atomically load a set of independently linked symbol files for one core.
+#[derive(Serialize, Deserialize, Schema)]
+pub struct LoadSymbolFilesRequest {
+    pub sessid: Key<Session>,
+    pub core: u32,
+    pub primary: Option<ServerPath>,
+    pub paths: Vec<ServerPath>,
+}
+
+pub type LoadSymbolFilesResponse = NoResponse;
+
 /// A single register, in the wire format used by the rich stack trace.
 #[derive(Serialize, Deserialize, Schema, Clone, PartialEq)]
 pub struct WireDebugRegister {

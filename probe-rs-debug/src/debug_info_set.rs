@@ -1,6 +1,7 @@
 use std::{
     ops::Range,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use object::{Object, ObjectSection};
@@ -12,7 +13,8 @@ use crate::{
 
 /// Debug information for independently linked images on a single core.
 pub struct DebugInfoSet {
-    images: Vec<Image>,
+    images: Vec<Arc<Image>>,
+    has_primary: bool,
 }
 
 #[cfg(test)]
@@ -114,7 +116,7 @@ impl Image {
         })
     }
 
-    fn check_overlap(&self, images: &[Image]) -> Result<(), DebugError> {
+    fn check_overlap(&self, images: &[Arc<Image>]) -> Result<(), DebugError> {
         for range in self.ranges.iter().flatten() {
             for other in images {
                 if let Some(overlap) = other
@@ -143,11 +145,12 @@ impl DebugInfoSet {
     /// Wrap legacy single-file debug information without restricting address lookup.
     pub fn single(info: DebugInfo) -> Self {
         Self {
-            images: vec![Image {
+            images: vec![Arc::new(Image {
                 info,
                 path: PathBuf::new(),
                 ranges: None,
-            }],
+            })],
+            has_primary: true,
         }
     }
 
@@ -164,9 +167,25 @@ impl DebugInfoSet {
         {
             let image = Image::from_file(path)?;
             image.check_overlap(&images)?;
-            images.push(image);
+            images.push(Arc::new(image));
         }
-        Ok(Self { images })
+        Ok(Self {
+            images,
+            has_primary: primary.is_some(),
+        })
+    }
+
+    /// Validate and replace the primary image, retaining the already loaded supplemental images.
+    pub fn with_primary(&self, path: &Path) -> Result<Self, DebugError> {
+        let primary = Image::from_file(path)?;
+        let supplements = &self.images[usize::from(self.has_primary)..];
+        primary.check_overlap(supplements)?;
+        let mut images = vec![Arc::new(primary)];
+        images.extend_from_slice(supplements);
+        Ok(Self {
+            images,
+            has_primary: true,
+        })
     }
 
     /// The image owning this instruction address, if any.

@@ -52,7 +52,7 @@ pub async fn scopes(
     let state = guard
         .get_mut(&request.sessid)
         .ok_or("No debug state for session")?;
-    let debug_info = state.debug_info.clone();
+    let debug_info = state.debug_info_for_core(request.core as usize);
     let core_state = state
         .per_core
         .get_mut(&(request.core as usize))
@@ -140,7 +140,7 @@ pub async fn variables(
     let Some(state) = guard.get_mut(&request.sessid) else {
         Err("No debug state for session")?
     };
-    let debug_info = state.debug_info.clone();
+    let debug_info = state.debug_info_for_core(request.core as usize);
     let Some(core_state) = state.per_core.get_mut(&(request.core as usize)) else {
         Err("No debug state for core")?
     };
@@ -448,7 +448,7 @@ pub async fn evaluate(
     let Some(state) = guard.get_mut(&request.sessid) else {
         Err("No debug state for session")?
     };
-    let debug_info = state.debug_info.clone();
+    let debug_info = state.debug_info_for_core(request.core as usize);
     let Some(core_state) = state.per_core.get_mut(&(request.core as usize)) else {
         Err("No debug state for core")?
     };
