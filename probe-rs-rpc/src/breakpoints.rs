@@ -17,13 +17,15 @@ pub struct WireSourceLocation {
     pub address: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, Schema)]
+#[derive(Clone, Debug, Serialize, Deserialize, Schema)]
 pub struct SourceBreakpointLocation {
     pub path: String,
     pub line: u64,
     pub column: Option<u64>,
 }
 
+/// Resolve breakpoints using the active symbol set's owning core when scoped,
+/// or session-wide debug information when unscoped.
 #[derive(Serialize, Deserialize, Schema)]
 pub struct ResolveSourceBreakpointsRequest {
     pub sessid: Key<Session>,
@@ -44,6 +46,17 @@ pub struct BreakpointResolution {
 
 pub type ResolveSourceBreakpointsResponse = RpcResult<Vec<BreakpointResolution>>;
 
+/// All addresses at which one logical source breakpoint can be installed.
+#[derive(Clone, Debug, Serialize, Deserialize, Schema)]
+pub struct BreakpointLocations {
+    pub breakpoints: Vec<WireVerifiedBreakpoint>,
+    pub error: Option<String>,
+}
+
+pub type ResolveBreakpointLocationsResponse = RpcResult<Vec<BreakpointLocations>>;
+
+/// Resolve addresses using the active symbol set's owning core when scoped,
+/// or session-wide debug information when unscoped.
 #[derive(Serialize, Deserialize, Schema)]
 pub struct ResolveSourceLocationsRequest {
     pub sessid: Key<Session>,

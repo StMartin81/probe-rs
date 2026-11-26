@@ -1,21 +1,36 @@
 use postcard_rpc::header::VarHeader;
 use probe_rs_debug::TypedPath;
 use probe_rs_rpc::breakpoints::{
-    BreakpointResolution, ResolveSourceBreakpointsRequest, ResolveSourceBreakpointsResponse,
+    BreakpointLocations, BreakpointResolution, ResolveBreakpointLocationsResponse,
+    ResolveSourceBreakpointsRequest, ResolveSourceBreakpointsResponse,
     ResolveSourceLocationsRequest, ResolveSourceLocationsResponse,
 };
 
 use crate::rpc::functions::RpcContext;
 
-/// Reported per breakpoint when the session was attached without a program
-/// binary, so no DWARF is available to resolve source locations against.
+/// Reported per breakpoint when no DWARF is available for the session.
 const NO_DEBUG_INFO: &str = "No debug information is loaded for this session.";
 
 pub async fn resolve_source_breakpoints(
     ctx: &mut RpcContext,
-    _header: VarHeader,
+    header: VarHeader,
     request: ResolveSourceBreakpointsRequest,
 ) -> ResolveSourceBreakpointsResponse {
+    Ok(resolve_breakpoint_locations(ctx, header, request)
+        .await?
+        .into_iter()
+        .map(|locations| BreakpointResolution {
+            breakpoint: locations.breakpoints.into_iter().next(),
+            error: locations.error,
+        })
+        .collect())
+}
+
+pub async fn resolve_breakpoint_locations(
+    ctx: &mut RpcContext,
+    _header: VarHeader,
+    request: ResolveSourceBreakpointsRequest,
+) -> ResolveBreakpointLocationsResponse {
     let debug_info = ctx
         .with_server_debug_state(request.sessid, |state| state.debug_info.clone())
         .await;
@@ -26,8 +41,8 @@ pub async fn resolve_source_breakpoints(
         return Ok(request
             .locations
             .into_iter()
-            .map(|_| BreakpointResolution {
-                breakpoint: None,
+            .map(|_| BreakpointLocations {
+                breakpoints: vec![],
                 error: Some(NO_DEBUG_INFO.to_string()),
             })
             .collect());
@@ -42,15 +57,15 @@ pub async fn resolve_source_breakpoints(
                 location.line,
                 location.column,
             ) {
-                Ok(breakpoints) => BreakpointResolution {
-                    breakpoint: breakpoints
+                Ok(breakpoints) => BreakpointLocations {
+                    breakpoints: breakpoints
                         .into_iter()
-                        .next()
-                        .map(convert::to_wire_verified_breakpoint),
+                        .map(convert::to_wire_verified_breakpoint)
+                        .collect(),
                     error: None,
                 },
-                Err(error) => BreakpointResolution {
-                    breakpoint: None,
+                Err(error) => BreakpointLocations {
+                    breakpoints: vec![],
                     error: Some(error.to_string()),
                 },
             }

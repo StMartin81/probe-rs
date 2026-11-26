@@ -7,7 +7,9 @@ use crate::rpc::probe_broker::ProbeBroker;
 use crate::rpc::{
     ConnectionState, Key, Session, SessionEntry, SessionState,
     functions::{
-        breakpoints::{resolve_source_breakpoints, resolve_source_locations},
+        breakpoints::{
+            resolve_breakpoint_locations, resolve_source_breakpoints, resolve_source_locations,
+        },
         chip::{chip_info, list_families, load_chip_family},
         core_ops::{
             core_clear_hw_bps, core_dump, core_enable_vc, core_halt, core_handle_semihosting,
@@ -546,8 +548,9 @@ postcard_rpc::define_dispatch! {
         | PrepareDebugInfoUpdateEndpoint   | async | prepare_debug_info_update   |
         | FinishDebugInfoUpdateEndpoint    | async | finish_debug_info_update    |
         | LoadSymbolFilesEndpoint          | async | load_symbol_files          |
-        | ResolveSourceBreakpointsEndpoint | async | resolve_source_breakpoints |
-        | ResolveSourceLocationsEndpoint   | async | resolve_source_locations   |
+        | ResolveSourceBreakpointsEndpoint   | async | resolve_source_breakpoints  |
+        | ResolveBreakpointLocationsEndpoint | async | resolve_breakpoint_locations |
+        | ResolveSourceLocationsEndpoint     | async | resolve_source_locations     |
         | ScopesEndpoint                   | async | debug_scopes               |
         | VariablesEndpoint                | async | debug_variables            |
         | ClearCoreDebugStateEndpoint      | async | clear_core_debug_state     |

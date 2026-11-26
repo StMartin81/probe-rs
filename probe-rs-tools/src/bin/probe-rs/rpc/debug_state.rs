@@ -9,9 +9,9 @@ use probe_rs_debug::{DebugInfoSet, ObjectRef, StackFrame, VariableCache};
 /// that variable expansion and value reads happen next to the target.
 #[derive(Default)]
 pub struct ServerDebugState {
-    /// Cached DWARF for the session, or `None` when the session was attached
-    /// without a program binary. Callers that need DWARF must degrade
-    /// gracefully; SVD and semihosting state do not depend on it.
+    /// Active DWARF, if loaded. Core-less lookups use this set directly: it
+    /// belongs to `symbol_core` when scoped, and is session-wide otherwise.
+    /// Callers that specify a core use [`Self::debug_info_for_core`].
     pub debug_info: Option<Arc<DebugInfoSet>>,
     pub prepared_debug_info: Option<DebugInfoSet>,
     pub symbol_core: Option<usize>,

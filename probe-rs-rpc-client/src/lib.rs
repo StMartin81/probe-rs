@@ -32,8 +32,8 @@ use upload_cache::UploadCache;
 pub use upload_cache::{ContentHash, ResolvedUpload};
 
 use probe_rs_rpc::breakpoints::{
-    BreakpointResolution, ResolveSourceBreakpointsRequest, ResolveSourceLocationsRequest,
-    SourceBreakpointLocation, WireSourceLocation,
+    BreakpointLocations, BreakpointResolution, ResolveSourceBreakpointsRequest,
+    ResolveSourceLocationsRequest, SourceBreakpointLocation, WireSourceLocation,
 };
 use probe_rs_rpc::chip::{ChipData, ChipFamily, ChipInfoRequest, LoadChipFamilyRequest};
 use probe_rs_rpc::core_ops::{
@@ -100,13 +100,13 @@ use probe_rs_rpc::{
     PollRttUpEndpoint, PrepareDebugInfoUpdateEndpoint, ProgressEventTopic, ReadBytesEndpoint,
     ReadMemory8Endpoint, ReadMemory16Endpoint, ReadMemory32Endpoint, ReadMemory64Endpoint,
     ResetCoreAndHaltEndpoint, ResetCoreEndpoint, ResetTargetEndpoint,
-    ResolveSourceBreakpointsEndpoint, ResolveSourceLocationsEndpoint, ResumeCoresEndpoint,
-    RpcError, RpcResult, RttDownEndpoint, RttTopic, RunTestEndpoint, ScopesEndpoint,
-    SelectProbeEndpoint, SemihostingTopic, SerialTopic, SerialWriteEndpoint, SetVariableEndpoint,
-    TakeRichStackTraceEndpoint, TakeStackTraceEndpoint, TargetInfoDataTopic, TargetInfoEndpoint,
-    TargetMetadataEndpoint, TempFileDataEndpoint, TestKickoffEndpoint, TokioSpawner,
-    VariablesEndpoint, VerifyEndpoint, WriteBytesEndpoint, WriteMemory8Endpoint,
-    WriteMemory16Endpoint, WriteMemory32Endpoint, WriteMemory64Endpoint,
+    ResolveBreakpointLocationsEndpoint, ResolveSourceBreakpointsEndpoint,
+    ResolveSourceLocationsEndpoint, ResumeCoresEndpoint, RpcError, RpcResult, RttDownEndpoint,
+    RttTopic, RunTestEndpoint, ScopesEndpoint, SelectProbeEndpoint, SemihostingTopic, SerialTopic,
+    SerialWriteEndpoint, SetVariableEndpoint, TakeRichStackTraceEndpoint, TakeStackTraceEndpoint,
+    TargetInfoDataTopic, TargetInfoEndpoint, TargetMetadataEndpoint, TempFileDataEndpoint,
+    TestKickoffEndpoint, TokioSpawner, VariablesEndpoint, VerifyEndpoint, WriteBytesEndpoint,
+    WriteMemory8Endpoint, WriteMemory16Endpoint, WriteMemory32Endpoint, WriteMemory64Endpoint,
 };
 use probe_rs_rpc::{FlashLoader, Key, RttClient, Session};
 
@@ -1336,7 +1336,8 @@ impl SessionInterface {
         self.client.resolve_upload(path).await
     }
 
-    /// Resolve source file/line requests against the server-owned debug info.
+    /// Resolve the first location for each source breakpoint using the active
+    /// symbol set's owning core when scoped, or session-wide DWARF otherwise.
     pub async fn resolve_source_breakpoints(
         &self,
         locations: Vec<SourceBreakpointLocation>,
@@ -1349,7 +1350,22 @@ impl SessionInterface {
             .await
     }
 
-    /// Resolve instruction addresses to source metadata using server DWARF.
+    /// Resolve all locations for each source breakpoint (at most one per image,
+    /// in configured order), with the same scope as [`Self::resolve_source_breakpoints`].
+    pub async fn resolve_breakpoint_locations(
+        &self,
+        locations: Vec<SourceBreakpointLocation>,
+    ) -> Result<Vec<BreakpointLocations>, ClientError> {
+        self.client
+            .send_resp::<ResolveBreakpointLocationsEndpoint, _>(&ResolveSourceBreakpointsRequest {
+                sessid: self.sessid,
+                locations,
+            })
+            .await
+    }
+
+    /// Resolve instruction addresses to source metadata using the active symbol
+    /// set's owning core when scoped, or session-wide DWARF otherwise.
     pub async fn resolve_source_locations(
         &self,
         addresses: Vec<u64>,

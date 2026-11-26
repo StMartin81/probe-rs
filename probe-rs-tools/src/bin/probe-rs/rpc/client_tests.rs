@@ -1,6 +1,6 @@
-use std::io::Write;
+use std::{io::Write, path::PathBuf};
 
-use probe_rs_rpc::Key;
+use probe_rs_rpc::{Key, breakpoints::SourceBreakpointLocation};
 use probe_rs_rpc_client::{RpcClient, SessionInterface};
 use tempfile::NamedTempFile;
 
@@ -56,6 +56,102 @@ async fn local_prepare_debug_info_update_uploads_a_snapshot() {
     let path = serde_json::to_value(upload.server_path()).unwrap();
     assert_eq!(std::fs::read(path.as_str().unwrap()).unwrap(), bytes);
     session.finish_debug_info_update(true).await.unwrap();
+
+    drop(session);
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn coreless_source_lookups_use_the_active_symbol_set() {
+    let (server, tx, rx) = RpcApp::create_server(
+        16,
+        ProbeAccess::All,
+        Arc::new(ProbeBroker::new()),
+        HostFiles::Allow,
+    );
+    let handle = tokio::spawn(async move { server.run().await });
+    let session = SessionInterface::new(RpcClient::new_local_from_wire(tx, rx), Key::new());
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../probe-rs-debug/tests/debug-unwind-tests");
+    let first = fixtures.join("nRF52833_xxAA_full_unwind.elf");
+    let second = fixtures.join("RP2040_full_unwind.elf");
+    let addresses = [0x25c, 0x10000388, 0x20000000];
+
+    session.load_debug_info(first.clone()).await.unwrap();
+    let sources = session
+        .resolve_source_locations(addresses.to_vec())
+        .await
+        .unwrap();
+    let [Some(first_source), None, None] = sources.as_slice() else {
+        panic!("expected only the session-wide ELF's address to resolve: {sources:?}");
+    };
+    let requests = vec![
+        SourceBreakpointLocation {
+            path: first_source.path.clone(),
+            line: 49,
+            column: None,
+        },
+        SourceBreakpointLocation {
+            path: "missing.rs".to_owned(),
+            line: 49,
+            column: None,
+        },
+    ];
+
+    for scoped in [false, true] {
+        if scoped {
+            // Use a nonzero owner: no core is passed by any of these lookups.
+            session
+                .load_symbol_files(1, None, &[first.clone(), second.clone()])
+                .await
+                .unwrap();
+            let sources = session
+                .resolve_source_locations(addresses.to_vec())
+                .await
+                .unwrap();
+            let [Some(first), Some(second), None] = sources.as_slice() else {
+                panic!("expected both addresses to resolve in the owning core's set: {sources:?}");
+            };
+            assert_eq!(first, first_source);
+            assert_eq!(second.line, Some(47));
+        }
+
+        let all = session
+            .resolve_breakpoint_locations(requests.clone())
+            .await
+            .unwrap();
+        let [resolved, missing] = all.as_slice() else {
+            panic!("expected a result per source breakpoint: {all:?}");
+        };
+        let expected = if scoped {
+            &[0x272, 0x1000039c][..]
+        } else {
+            &[0x272]
+        };
+        assert_eq!(
+            resolved
+                .breakpoints
+                .iter()
+                .map(|bp| bp.address)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(resolved.error.is_none());
+        assert!(missing.breakpoints.is_empty());
+        assert!(missing.error.is_some());
+
+        let legacy = session
+            .resolve_source_breakpoints(requests.clone())
+            .await
+            .unwrap();
+        let [resolved, unresolved] = legacy.as_slice() else {
+            panic!("expected a result per source breakpoint: {legacy:?}");
+        };
+        assert_eq!(resolved.breakpoint.as_ref().unwrap().address, expected[0]);
+        assert!(resolved.error.is_none());
+        assert!(unresolved.breakpoint.is_none());
+        assert_eq!(unresolved.error, missing.error);
+    }
 
     drop(session);
     let _ = handle.await;

@@ -1,8 +1,9 @@
 use postcard_rpc::{TopicDirection, endpoints, topics};
 
 use crate::breakpoints::{
-    ResolveSourceBreakpointsRequest, ResolveSourceBreakpointsResponse,
-    ResolveSourceLocationsRequest, ResolveSourceLocationsResponse,
+    ResolveBreakpointLocationsResponse, ResolveSourceBreakpointsRequest,
+    ResolveSourceBreakpointsResponse, ResolveSourceLocationsRequest,
+    ResolveSourceLocationsResponse,
 };
 use crate::chip::{ChipInfoRequest, ChipInfoResponse, ListFamiliesResponse, LoadChipFamilyRequest};
 use crate::core_ops::{
@@ -106,6 +107,7 @@ endpoints! {
     | FinishDebugInfoUpdateEndpoint    | FinishDebugInfoUpdateRequest    | LoadDebugInfoResponse            | "debug_state/finish_debug_info_update"   |
     | LoadSymbolFilesEndpoint          | LoadSymbolFilesRequest          | LoadSymbolFilesResponse          | "debug_state/load_symbol_files"          |
     | ResolveSourceBreakpointsEndpoint | ResolveSourceBreakpointsRequest | ResolveSourceBreakpointsResponse | "debug_state/resolve_source_breakpoints" |
+    | ResolveBreakpointLocationsEndpoint | ResolveSourceBreakpointsRequest | ResolveBreakpointLocationsResponse | "debug_state/resolve_breakpoint_locations" |
     | ResolveSourceLocationsEndpoint   | ResolveSourceLocationsRequest   | ResolveSourceLocationsResponse   | "debug_state/resolve_source_locations"   |
     | ClearCoreDebugStateEndpoint      | ClearCoreDebugStateRequest      | NoResponse                       | "debug_state/clear_core"                 |
     | LoadSvdEndpoint                  | LoadSvdRequest                  | LoadSvdResponse                  | "debug_state/load_svd"                   |
