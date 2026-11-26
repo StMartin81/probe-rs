@@ -182,6 +182,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rebuild_keeps_unresolved_logical_ids_and_drops_unresolved_repl_breakpoints()
+    -> Result<()> {
+        use crate::cmd::dap_server::{
+            debug_adapter::{dap::adapter::DebugAdapter, protocol::DapAdapter},
+            server::{
+                configuration::{CoreConfig, SessionConfig},
+                session_data::{
+                    ActiveBreakpoint, BreakpointType, LogicalSourceBreakpoint, SessionData,
+                    SourceLocationScope,
+                },
+            },
+        };
+        use probe_rs_debug::{SourceLocation, TypedPath};
+        use probe_rs_rpc::breakpoints::SourceBreakpointLocation;
+
+        let lister = Arc::new(TestLister::new());
+        lister.probes.lock().unwrap().push(fake_probe("source-bp"));
+        with_test_lister_rpc(lister, async |client| {
+            let mut config = SessionConfig {
+                chip: Some(TEST_CHIP_NAME.to_owned()),
+                remote_server_mode: true,
+                core_configs: vec![CoreConfig {
+                    program_binary: Some(program_binary()),
+                    ..CoreConfig::default()
+                }],
+                ..SessionConfig::default()
+            };
+            let mut session =
+                SessionData::new_rpc_backed(client, &mut config, time::UtcOffset::UTC, None)
+                    .await?;
+            let mut adapter = DebugAdapter::new(DapAdapter::new(std::io::empty(), std::io::sink()));
+            // The fake probe has no breakpoint comparators. Seed the prior image's
+            // cached addresses; the rebuilt image has neither source location.
+            let address = 0x272;
+            let cleared_path = "old.rs";
+            let pending = |id, path: &str| LogicalSourceBreakpoint {
+                id,
+                source: Default::default(),
+                requested: SourceBreakpointLocation {
+                    path: path.into(),
+                    line: 49,
+                    column: Some(1),
+                },
+                addresses: vec![address],
+            };
+            let core = session.core_data_mut(0)?;
+            core.source_breakpoints = vec![pending(7, cleared_path), pending(8, "missing.rs")];
+            core.breakpoints.push(ActiveBreakpoint {
+                address,
+                breakpoint_type: BreakpointType::SourceBreakpoint {
+                    source: Default::default(),
+                    location: SourceLocationScope::Specific(SourceLocation {
+                        path: TypedPath::derive("missing-repl.rs").to_path_buf(),
+                        line: Some(49),
+                        column: None,
+                        address: Some(address),
+                    }),
+                },
+            });
+            let halted = probe_rs::CoreStatus::Halted(probe_rs::HaltReason::Breakpoint(
+                probe_rs::BreakpointCause::Hardware,
+            ));
+            assert_eq!(
+                core.hit_source_breakpoint_ids(halted, Some(address)),
+                Some(vec![7, 8])
+            );
+            session
+                .replace_source_breakpoints(0, Some(cleared_path), vec![], &adapter)
+                .await?;
+            assert_eq!(
+                session
+                    .core_data(0)?
+                    .hit_source_breakpoint_ids(halted, Some(address)),
+                Some(vec![8]),
+            );
+
+            session.recompute_breakpoints(0, &mut adapter).await?;
+            let core = session.core_data(0)?;
+            assert!(core.breakpoints.is_empty());
+            assert_eq!(core.hit_source_breakpoint_ids(halted, Some(address)), None);
+            let [unresolved] = core.source_breakpoints.as_slice() else {
+                panic!("expected one unresolved logical source breakpoint");
+            };
+            assert_eq!(unresolved.id, 8);
+            assert!(unresolved.addresses.is_empty());
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
     async fn sequential_dap_rpc_connections_are_distinct() {
         let lister = Arc::new(TestLister::new());
         lister.probes.lock().unwrap().push(fake_probe("serial-a"));

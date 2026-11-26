@@ -9,7 +9,7 @@ use probe_rs_rpc::rtt_client::ScanRegion as WireScanRegion;
 pub(crate) type ChannelNames = Vec<(u32, String)>;
 use crate::cmd::dap_server::server::debug_rtt;
 use crate::util::stream_decoder::DefmtState;
-use probe_rs::CoreStatus;
+use probe_rs::{CoreStatus, HaltReason};
 
 /// [CoreData] is used to cache data needed by the debugger, on a per-core basis.
 pub struct CoreData {
@@ -30,6 +30,7 @@ pub struct CoreData {
     /// complete server unwind succeeds.
     pub stack_frames: Vec<probe_rs_debug::stack_frame::StackFrame>,
     pub breakpoints: Vec<session_data::ActiveBreakpoint>,
+    pub(crate) source_breakpoints: Vec<session_data::LogicalSourceBreakpoint>,
     pub rtt_scan_ranges: WireScanRegion,
     pub rtt_connection: Option<debug_rtt::RttConnection>,
     /// defmt data of the program binary, parsed on the first RTT attach.
@@ -48,6 +49,24 @@ pub struct CoreData {
 }
 
 impl CoreData {
+    pub(crate) fn hit_source_breakpoint_ids(
+        &self,
+        status: CoreStatus,
+        program_counter: Option<u64>,
+    ) -> Option<Vec<i64>> {
+        let pc = program_counter?;
+        if !matches!(status, CoreStatus::Halted(HaltReason::Breakpoint(_))) {
+            return None;
+        }
+        let ids: Vec<_> = self
+            .source_breakpoints
+            .iter()
+            .filter(|bp| bp.addresses.contains(&pc))
+            .map(|bp| bp.id)
+            .collect();
+        (!ids.is_empty()).then_some(ids)
+    }
+
     pub(crate) fn invalidate_stack_frame_cache(&mut self) {
         self.stack_frames.clear();
     }
@@ -85,6 +104,7 @@ fn stack_frame_display_cache_is_invalidated_before_replacement() {
         target_name: String::new(),
         stack_frames: vec![frame(1)],
         breakpoints: vec![],
+        source_breakpoints: vec![],
         rtt_scan_ranges: WireScanRegion::Ranges(vec![]),
         rtt_connection: None,
         defmt_state: None,

@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use linkme::distributed_slice;
 use probe_rs::{CoreStatus, HaltReason};
 use probe_rs_debug::{ColumnType, SourceLocation, VerifiedBreakpoint};
@@ -15,7 +17,9 @@ use crate::cmd::dap_server::{
         request_helpers::get_dap_source,
     },
     server::core_data::CoreData,
-    server::session_data::{ActiveBreakpoint, BreakpointType, SourceLocationScope},
+    server::session_data::{
+        ActiveBreakpoint, BreakpointType, LogicalSourceBreakpoint, SourceLocationScope,
+    },
 };
 use crate::util::style::format_location;
 use probe_rs_rpc::breakpoints::SourceBreakpointLocation;
@@ -230,6 +234,42 @@ fn breakpoint_set_message(
     )
 }
 
+fn logical_source_clear(
+    logical: &[LogicalSourceBreakpoint],
+    active: &[ActiveBreakpoint],
+    path: &str,
+    line: u64,
+    column: Option<u64>,
+) -> (BTreeSet<i64>, Vec<u64>) {
+    let path = TypedPath::derive(path);
+    let ids: BTreeSet<_> = logical
+        .iter()
+        .filter(|bp| {
+            bp.requested.line == line
+                && column.is_none_or(|column| bp.requested.column == Some(column))
+                && probe_rs_debug::path_matches(TypedPath::derive(&bp.requested.path), path)
+        })
+        .map(|bp| bp.id)
+        .collect();
+    let shared: BTreeSet<_> = active
+        .iter()
+        .map(|bp| bp.address)
+        .chain(
+            logical
+                .iter()
+                .filter(|bp| !ids.contains(&bp.id))
+                .flat_map(|bp| bp.addresses.iter().copied()),
+        )
+        .collect();
+    let addresses: BTreeSet<_> = logical
+        .iter()
+        .filter(|bp| ids.contains(&bp.id))
+        .flat_map(|bp| bp.addresses.iter().copied())
+        .filter(|address| !shared.contains(address))
+        .collect();
+    (ids, addresses.into_iter().collect())
+}
+
 async fn clear_breakpoint<'a>(
     backend: &'a mut RpcBackend,
     core_data: &'a mut CoreData,
@@ -247,23 +287,57 @@ async fn clear_breakpoint<'a>(
     let address = match parse_breakpoint_location(token)? {
         BreakpointLocation::Address(addr) => addr,
         BreakpointLocation::FileLine { path, line, column } => {
-            backend
-                .resolve_source_breakpoints(vec![SourceBreakpointLocation {
-                    path: path.to_string(),
-                    line,
-                    column,
-                }])
+            let (ids, addresses) = logical_source_clear(
+                &core_data.source_breakpoints,
+                &core_data.breakpoints,
+                path,
+                line,
+                column,
+            );
+            if !ids.is_empty() {
+                if !addresses.is_empty() {
+                    backend.clear_hw_breakpoints(core_index, addresses).await?;
+                }
+                core_data
+                    .source_breakpoints
+                    .retain(|bp| !ids.contains(&bp.id));
+                for id in ids {
+                    notify_breakpoint_removed(adapter, id)?;
+                }
+                return Ok(EvalResponse::Message("Breakpoint cleared".to_string()));
+            }
+            let address = resolve_one_source_breakpoint(backend, path, line, column)
                 .await?
-                .pop()
-                .ok_or_else(|| {
-                    DebuggerError::UserMessage(
-                        "Server returned no source breakpoint resolution.".to_string(),
+                .address;
+            let matches = |bp: &ActiveBreakpoint| {
+                bp.address == address
+                    && matches!(&bp.breakpoint_type,
+                        BreakpointType::SourceBreakpoint { source, .. }
+                        if source.path.as_ref().is_some_and(|stored| probe_rs_debug::path_matches(
+                            TypedPath::derive(stored), TypedPath::derive(path)))
                     )
-                })?
-                .map_err(|error| {
-                    DebuggerError::UserMessage(format!("Cannot resolve {path}:{line}: {error}"))
-                })?
-                .address
+            };
+            if !core_data.breakpoints.iter().any(matches) {
+                return Err(DebuggerError::UserMessage(format!(
+                    "No breakpoint found at {path}:{line}."
+                )));
+            }
+            if !core_data
+                .breakpoints
+                .iter()
+                .any(|bp| bp.address == address && !matches(bp))
+                && !core_data
+                    .source_breakpoints
+                    .iter()
+                    .any(|bp| bp.addresses.contains(&address))
+            {
+                backend
+                    .clear_hw_breakpoints(core_index, vec![address])
+                    .await?;
+            }
+            core_data.breakpoints.retain(|bp| !matches(bp));
+            notify_breakpoint_removed(adapter, address as i64)?;
+            return Ok(EvalResponse::Message("Breakpoint cleared".to_string()));
         }
     };
 
@@ -272,39 +346,132 @@ async fn clear_breakpoint<'a>(
         .await?;
     let before = core_data.breakpoints.len();
     core_data.breakpoints.retain(|ab| ab.address != address);
-    let removed = before != core_data.breakpoints.len();
-    if !removed {
+    let removed_active = before != core_data.breakpoints.len();
+    let affected = clear_logical_address(&mut core_data.source_breakpoints, address);
+    if !removed_active && affected.is_empty() {
         return Err(DebuggerError::UserMessage(format!(
             "No breakpoint found at {address:#x}."
         )));
     }
 
-    let body = serde_json::to_value(BreakpointEventBody {
+    if removed_active {
+        notify_breakpoint_removed(adapter, address as i64)?;
+    }
+    for event in affected {
+        adapter.send_event("breakpoint", Some(event))?;
+    }
+    Ok(EvalResponse::Message("Breakpoint cleared".to_string()))
+}
+
+fn clear_logical_address(
+    logical: &mut Vec<LogicalSourceBreakpoint>,
+    address: u64,
+) -> Vec<BreakpointEventBody> {
+    let mut affected = Vec::new();
+    logical.retain_mut(|bp| {
+        if !bp.addresses.contains(&address) {
+            return true;
+        }
+        bp.addresses.retain(|candidate| *candidate != address);
+        let remaining = bp.addresses.first().copied();
+        affected.push(breakpoint_clear_event(bp.id, remaining));
+        remaining.is_some()
+    });
+    affected
+}
+
+fn notify_breakpoint_removed(adapter: &mut DebugAdapter, id: i64) -> anyhow::Result<()> {
+    adapter.send_event("breakpoint", Some(breakpoint_clear_event(id, None)))
+}
+
+fn breakpoint_clear_event(id: i64, remaining: Option<u64>) -> BreakpointEventBody {
+    BreakpointEventBody {
         breakpoint: Breakpoint {
-            id: Some(address as i64),
+            id: Some(id),
             column: None,
             end_column: None,
             end_line: None,
-            instruction_reference: None,
+            instruction_reference: remaining.map(|address| format!("{address:#010X}")),
             line: None,
             message: None,
             offset: None,
             source: None,
-            verified: false,
+            verified: remaining.is_some(),
             reason: None,
         },
-        reason: "removed".to_string(),
-    })
-    .ok();
-
-    adapter.dyn_send_event("breakpoint", body)?;
-
-    Ok(EvalResponse::Message("Breakpoint cleared".to_string()))
+        reason: if remaining.is_some() {
+            "changed"
+        } else {
+            "removed"
+        }
+        .into(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn breakpoint(
+        id: i64,
+        line: u64,
+        column: Option<u64>,
+        addresses: Vec<u64>,
+    ) -> LogicalSourceBreakpoint {
+        LogicalSourceBreakpoint {
+            id,
+            source: Source::default(),
+            requested: SourceBreakpointLocation {
+                path: "/app/src/main.rs".into(),
+                line,
+                column,
+            },
+            addresses,
+        }
+    }
+
+    #[test]
+    fn clear_address_notifies_all_affected_logical_ids() {
+        let mut logical = vec![
+            breakpoint(7, 42, None, vec![0x100]),
+            breakpoint(8, 43, None, vec![0x100, 0x200]),
+            breakpoint(9, 44, None, vec![]),
+        ];
+        let events = clear_logical_address(&mut logical, 0x100);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].breakpoint.id, Some(7));
+        assert_eq!(events[0].reason, "removed");
+        assert_eq!(events[1].breakpoint.id, Some(8));
+        assert_eq!(events[1].reason, "changed");
+        assert_eq!(
+            events[1].breakpoint.instruction_reference.as_deref(),
+            Some("0x00000200")
+        );
+        assert_eq!(logical.iter().map(|bp| bp.id).collect::<Vec<_>>(), [8, 9]);
+        assert_eq!(logical[0].addresses, [0x200]);
+    }
+
+    #[test]
+    fn clear_file_line_removes_logical_ids_and_only_unshared_addresses() {
+        let logical = vec![
+            breakpoint(7, 42, Some(1), vec![0x100, 0x200, 0x300]),
+            breakpoint(8, 42, Some(2), vec![0x200]),
+            breakpoint(9, 43, Some(1), vec![0x300]),
+            breakpoint(10, 42, Some(1), vec![]),
+        ];
+        let active = [ActiveBreakpoint {
+            breakpoint_type: BreakpointType::InstructionBreakpoint,
+            address: 0x100,
+        }];
+        assert_eq!(
+            logical_source_clear(&logical, &active, "src/main.rs", 42, Some(1)),
+            (BTreeSet::from([7, 10]), vec![])
+        );
+        assert_eq!(
+            logical_source_clear(&logical, &active, "main.rs", 42, None),
+            (BTreeSet::from([7, 8, 10]), vec![0x200])
+        );
+    }
 
     #[test]
     fn parses_windows_source_breakpoint_from_the_right() {

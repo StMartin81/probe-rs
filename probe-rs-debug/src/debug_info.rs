@@ -567,7 +567,7 @@ impl DebugInfo {
 ///
 /// Separators are normalized to `/` before comparison so that cross-OS paths (e.g. DWARF info
 /// embedded by a Windows compiler, inspected on Linux) are handled correctly.
-pub(crate) fn path_matches(full_path: TypedPath, partial_path: TypedPath) -> bool {
+pub fn path_matches(full_path: TypedPath, partial_path: TypedPath) -> bool {
     let ignore_case = full_path.is_windows() || partial_path.is_windows();
     let normalize_path = |path: TypedPath| {
         let string = path.normalize().to_string_lossy().replace('\\', "/");

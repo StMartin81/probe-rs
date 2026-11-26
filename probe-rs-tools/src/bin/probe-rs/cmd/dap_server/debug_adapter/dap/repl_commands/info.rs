@@ -235,12 +235,18 @@ async fn print_breakpoints<'a>(
 ) -> EvalResult {
     let colorize = adapter.supports_ansi_styling;
     let mut response_message = String::new();
-    for (idx, ab) in core_data.breakpoints.iter().enumerate() {
+    let addresses = core_data.breakpoints.iter().map(|bp| bp.address).chain(
+        core_data
+            .source_breakpoints
+            .iter()
+            .flat_map(|bp| bp.addresses.iter().copied()),
+    );
+    for (idx, address) in addresses.enumerate() {
         #[expect(clippy::unwrap_used, reason = "Writing to a string is infallible")]
         writeln!(
             &mut response_message,
             "Breakpoint #{idx} @ {}",
-            ReplAddress::new(format!("{:010X}", ab.address)).colorize(colorize)
+            ReplAddress::new(format!("{address:010X}")).colorize(colorize)
         )
         .unwrap();
     }

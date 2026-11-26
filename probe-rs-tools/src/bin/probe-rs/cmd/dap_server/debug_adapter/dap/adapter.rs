@@ -14,7 +14,7 @@ use crate::cmd::dap_server::{
     server::{
         configuration::ConsoleLog,
         core_data::CoreData,
-        session_data::{ActiveBreakpoint, BreakpointType, SessionData, SourceLocationScope},
+        session_data::{ActiveBreakpoint, BreakpointType, LogicalSourceBreakpoint, SessionData},
     },
 };
 use anyhow::{Context, Result, anyhow};
@@ -26,7 +26,7 @@ use probe_rs::{
     RegisterRole, RegisterValue, UnwindRule,
 };
 use probe_rs_debug::{
-    ColumnType, ObjectRef, SourceLocation, SteppingMode, VerifiedBreakpoint,
+    ColumnType, ObjectRef, SteppingMode,
     registers::{DebugRegister, DebugRegisters},
 };
 use probe_rs_rpc::breakpoints::SourceBreakpointLocation;
@@ -744,7 +744,9 @@ impl DebugAdapter {
                     preserve_focus_hint: None,
                     text: None,
                     all_threads_stopped: Some(self.all_cores_halted),
-                    hit_breakpoint_ids: None,
+                    hit_breakpoint_ids: session_data.core_data_opt(core_index).and_then(|core| {
+                        core.hit_source_breakpoint_ids(current_core_status, program_counter)
+                    }),
                 });
                 self.send_event("stopped", event_body)?;
             } else {
@@ -786,39 +788,12 @@ impl DebugAdapter {
                 ))),
             );
         };
-        let source = args.source.clone();
         let typed_source_path = NativePathBuf::from(source_path).to_typed_path_buf();
-        let requested_bps = args.breakpoints.as_deref().unwrap_or_default().to_vec();
-
-        let clear_addrs = {
-            let core_data = match session_data.core_data_mut(core_index) {
-                Err(error) => return self.send_response::<()>(request, Err(&error)),
-                Ok(core_data) => core_data,
-            };
-
-            let clear_addrs: Vec<u64> = core_data
-                .breakpoints
-                .iter()
-                .filter(|ab| {
-                    matches!(
-                        &ab.breakpoint_type,
-                        BreakpointType::SourceBreakpoint { source: bp_source, .. }
-                            if bp_source.as_ref() == &source
-                    )
-                })
-                .map(|ab| ab.address)
-                .collect();
-            core_data.breakpoints.retain(|ab| {
-                !matches!(
-                    &ab.breakpoint_type,
-                    BreakpointType::SourceBreakpoint { source: bp_source, .. }
-                        if bp_source.as_ref() == &source
-                )
-            });
-            clear_addrs
-        };
-        let locations = requested_bps
+        let path = typed_source_path.to_path().display().to_string();
+        let pending = args
+            .breakpoints
             .iter()
+            .flatten()
             .map(|bp| {
                 let line = if self.lines_start_at_1 {
                     bp.line as u64
@@ -830,147 +805,34 @@ impl DebugAdapter {
                 } else {
                     Some(bp.column.unwrap_or(0) as u64 + 1)
                 };
-                SourceBreakpointLocation {
-                    path: typed_source_path.to_path().display().to_string(),
-                    line,
-                    column,
+                LogicalSourceBreakpoint {
+                    id: i64::from(probe_rs_debug::get_object_reference()),
+                    source: args.source.clone(),
+                    requested: SourceBreakpointLocation {
+                        path: path.clone(),
+                        line,
+                        column,
+                    },
+                    addresses: vec![],
                 }
             })
             .collect();
-        let resolved = match session_data
-            .backend
-            .resolve_source_breakpoints(locations)
+        let breakpoints = match session_data
+            .replace_source_breakpoints(core_index, Some(&path), pending, self)
             .await
         {
-            Ok(resolved) => resolved
-                .into_iter()
-                .map(|result| {
-                    result.map_err(|error| {
-                        format!(
-                            "Cannot set breakpoint here. Try reducing compile time-, and link time-, optimization in your build configuration, or choose a different source location: {error}"
-                        )
-                    })
-                })
-                .collect::<Vec<Result<VerifiedBreakpoint, String>>>(),
+            Ok(breakpoints) => breakpoints,
             Err(error) => {
                 return self.send_response::<()>(
                     request,
                     Err(&DebuggerError::Other(anyhow!(
-                        "Cannot set source breakpoint without debug information: {error}"
+                        "Could not set source breakpoints: {error}"
                     ))),
                 );
             }
         };
 
-        // One round trip to clear the old set, one to set the new set.
-        if let Err(error) = session_data
-            .backend
-            .clear_hw_breakpoints(core_index, clear_addrs)
-            .await
-        {
-            return self.send_response::<()>(
-                request,
-                Err(&DebuggerError::Other(anyhow!(
-                    "Failed to clear existing breakpoints before setting new ones: {error}"
-                ))),
-            );
-        }
-        let set_addrs: Vec<u64> = resolved
-            .iter()
-            .filter_map(|r| r.as_ref().ok().map(|vb| vb.address))
-            .collect();
-        let set_results = session_data
-            .backend
-            .set_hw_breakpoints(core_index, set_addrs)
-            .await
-            .map_err(|e| DebuggerError::Other(anyhow!("Failed to set breakpoints: {e}")))?;
-
-        let mut created_breakpoints: Vec<Breakpoint> = Vec::with_capacity(requested_bps.len());
-        let mut to_cache: Vec<(u64, SourceLocation)> = Vec::new();
-        let mut set_idx = 0;
-        for (i, bp) in requested_bps.iter().enumerate() {
-            match &resolved[i] {
-                Err(msg) => created_breakpoints.push(Breakpoint {
-                    column: None,
-                    end_column: None,
-                    end_line: None,
-                    id: None,
-                    line: Some(bp.line),
-                    message: Some(msg.clone()),
-                    source: None,
-                    instruction_reference: None,
-                    offset: None,
-                    verified: false,
-                    reason: Some("failed".to_string()),
-                }),
-                Ok(VerifiedBreakpoint {
-                    address,
-                    source_location,
-                }) => {
-                    let set_result = set_results.get(set_idx);
-                    set_idx += 1;
-                    if matches!(set_result, Some(Ok(()))) {
-                        to_cache.push((*address, source_location.clone()));
-                        created_breakpoints.push(Breakpoint {
-                            column: source_location.column.map(|col| match col {
-                                ColumnType::LeftEdge => 0_i64,
-                                ColumnType::Column(c) => c as i64,
-                            }),
-                            end_column: None,
-                            end_line: None,
-                            id: Some(*address as i64),
-                            line: source_location.line.map(|line| line as i64),
-                            message: Some(format!(
-                                "Source breakpoint at memory address: {address:#010X}"
-                            )),
-                            source: Some(source.clone()),
-                            instruction_reference: Some(format!("{address:#010X}")),
-                            offset: None,
-                            verified: true,
-                            reason: None,
-                        });
-                    } else {
-                        created_breakpoints.push(Breakpoint {
-                            column: None,
-                            end_column: None,
-                            end_line: None,
-                            id: None,
-                            line: Some(bp.line),
-                            message: Some(match set_result {
-                                Some(Err(error)) => format!(
-                                    "Failed to set hardware breakpoint at {address:#010X}: {error}"
-                                ),
-                                _ => {
-                                    format!("Failed to set hardware breakpoint at {address:#010X}")
-                                }
-                            }),
-                            source: None,
-                            instruction_reference: None,
-                            offset: None,
-                            verified: false,
-                            reason: Some("failed".to_string()),
-                        });
-                    }
-                }
-            }
-        }
-
-        // Update the client-side breakpoint cache.
-        if let Ok(core_data) = session_data.core_data_mut(core_index) {
-            for (address, source_location) in to_cache {
-                core_data.breakpoints.push(ActiveBreakpoint {
-                    breakpoint_type: BreakpointType::SourceBreakpoint {
-                        source: Box::new(source.clone()),
-                        location: SourceLocationScope::Specific(source_location),
-                    },
-                    address,
-                });
-            }
-        }
-
-        let breakpoint_body = SetBreakpointsResponseBody {
-            breakpoints: created_breakpoints,
-        };
+        let breakpoint_body = SetBreakpointsResponseBody { breakpoints };
         self.send_response(request, Ok(Some(breakpoint_body)))
     }
 
@@ -994,6 +856,15 @@ impl DebugAdapter {
                 .iter()
                 .filter(|ab| matches!(ab.breakpoint_type, BreakpointType::InstructionBreakpoint))
                 .map(|ab| ab.address)
+                .filter(|address| {
+                    !core_data.breakpoints.iter().any(|bp| {
+                        bp.address == *address
+                            && matches!(bp.breakpoint_type, BreakpointType::SourceBreakpoint { .. })
+                    }) && !core_data
+                        .source_breakpoints
+                        .iter()
+                        .any(|bp| bp.addresses.contains(address))
+                })
                 .collect();
             core_data
                 .breakpoints
@@ -1780,7 +1651,17 @@ impl DebugAdapter {
             })
             .map_err(DebuggerError::ProbeRs)?;
         if [Architecture::Riscv, Architecture::Xtensa].contains(&arch) {
-            let addrs: Vec<u64> = core_data.breakpoints.iter().map(|bp| bp.address).collect();
+            let addrs: Vec<u64> = core_data
+                .breakpoints
+                .iter()
+                .map(|bp| bp.address)
+                .chain(
+                    core_data
+                        .source_breakpoints
+                        .iter()
+                        .flat_map(|bp| bp.addresses.iter().copied()),
+                )
+                .collect();
             if !addrs.is_empty() {
                 backend
                     .set_hw_breakpoints(core_index, addrs)

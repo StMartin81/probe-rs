@@ -11,7 +11,10 @@ use crate::cmd::{
         debug_adapter::dap::{
             adapter::DebugAdapter,
             core_status::DapStatus,
-            dap_types::{ContinuedEventBody, MessageSeverity, Source, StoppedEventBody},
+            dap_types::{
+                Breakpoint, BreakpointEventBody, ContinuedEventBody, MessageSeverity, Source,
+                StoppedEventBody,
+            },
             repl_commands::{REPL_COMMANDS, embedded_test::EMBEDDED_TEST},
         },
     },
@@ -22,12 +25,12 @@ use crate::util::cli::attach_probe as attach_probe_rpc;
 use crate::util::stream_decoder::{DefmtProcessor, DefmtState, StreamDecoder, TextDecoder};
 use anyhow::{Result, anyhow};
 use probe_rs::{BreakpointCause, CoreStatus, HaltReason, rtt::find_rtt_control_block_in_raw_file};
-use probe_rs_debug::SourceLocation;
+use probe_rs_debug::{ColumnType, SourceLocation, VerifiedBreakpoint};
 use probe_rs_rpc::breakpoints::SourceBreakpointLocation;
 use probe_rs_rpc::format::FormatKind;
 use probe_rs_rpc::rtt_client::ScanRegion as WireScanRegion;
 use probe_rs_rpc_client::{ResolvedUpload, RpcClient, SessionInterface};
-use std::{any::Any, env::set_current_dir, path::Path};
+use std::{any::Any, collections::HashSet, env::set_current_dir, path::Path};
 use time::UtcOffset;
 
 use crate::util::rtt::RttConfig;
@@ -57,6 +60,119 @@ pub(crate) enum SourceLocationScope {
 pub struct ActiveBreakpoint {
     pub(crate) breakpoint_type: BreakpointType,
     pub(crate) address: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LogicalSourceBreakpoint {
+    pub id: i64,
+    pub source: Source,
+    pub requested: SourceBreakpointLocation,
+    pub addresses: Vec<u64>,
+}
+
+impl LogicalSourceBreakpoint {
+    fn response(
+        &mut self,
+        resolution: Result<Vec<VerifiedBreakpoint>, String>,
+        results: &mut impl Iterator<Item = Result<(), probe_rs_rpc::RpcError>>,
+        lines_start_at_1: bool,
+        columns_start_at_1: bool,
+    ) -> Breakpoint {
+        let mut response = Breakpoint {
+            id: Some(self.id),
+            source: Some(self.source.clone()),
+            line: Some(self.requested.line as i64 - i64::from(!lines_start_at_1)),
+            column: None,
+            end_column: None,
+            end_line: None,
+            instruction_reference: None,
+            offset: None,
+            verified: false,
+            message: None,
+            reason: Some("failed".into()),
+        };
+        self.addresses.clear();
+        let candidates = match resolution {
+            Ok(candidates) => candidates,
+            Err(error) => {
+                response.message = Some(format!("Cannot resolve source breakpoint: {error}"));
+                return response;
+            }
+        };
+        let count = candidates.len();
+        let mut failures = Vec::new();
+        for candidate in candidates {
+            let address = candidate.address;
+            match results.next() {
+                Some(Ok(())) => {
+                    if self.addresses.is_empty() {
+                        response.instruction_reference = Some(format!("{address:#010X}"));
+                        if let Some(line) = candidate.source_location.line {
+                            response.line = Some(line as i64 - i64::from(!lines_start_at_1));
+                        }
+                        response.column = candidate.source_location.column.map(|col| match col {
+                            ColumnType::LeftEdge => i64::from(columns_start_at_1),
+                            ColumnType::Column(c) => c as i64 - i64::from(!columns_start_at_1),
+                        });
+                    }
+                    self.addresses.push(address);
+                }
+                result => {
+                    let error = result.and_then(Result::err).map_or_else(
+                        || "missing hardware breakpoint result".to_owned(),
+                        |error| error.to_string(),
+                    );
+                    failures.push(format!("{address:#010X}: {error}"));
+                }
+            }
+        }
+        if !self.addresses.is_empty() {
+            response.verified = true;
+            response.reason = None;
+        }
+        if !failures.is_empty() {
+            response.message = Some(format!(
+                "Installed {} of {count} breakpoint locations; failed at {}",
+                self.addresses.len(),
+                failures.join("; ")
+            ));
+        }
+        response
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn logical_breakpoint_keeps_its_id_and_reports_partial_installation() {
+    let mut breakpoint = LogicalSourceBreakpoint {
+        id: 7,
+        source: Source::default(),
+        requested: SourceBreakpointLocation {
+            path: "main.rs".into(),
+            line: 12,
+            column: None,
+        },
+        addresses: vec![],
+    };
+    let candidates = [0x100, 0x200].map(|address| VerifiedBreakpoint {
+        address,
+        source_location: SourceLocation {
+            path: probe_rs_debug::TypedPath::derive(b"main.rs").to_path_buf(),
+            line: Some(12),
+            column: None,
+            address: Some(address),
+        },
+    });
+    let response = breakpoint.response(
+        Ok(candidates.into()),
+        &mut [Err("no breakpoint units left".into()), Ok(())].into_iter(),
+        true,
+        true,
+    );
+    assert!(response.verified);
+    assert_eq!(response.id, Some(7));
+    assert_eq!(breakpoint.addresses, vec![0x200]);
+    assert!(response.message.unwrap().contains("Installed 1 of 2"));
 }
 
 /// DAP-session state and per-core display metadata.
@@ -385,7 +501,23 @@ impl SessionData {
     pub(crate) async fn recompute_breakpoints(
         &mut self,
         core_index: usize,
+        adapter: &mut DebugAdapter,
     ) -> Result<(), DebuggerError> {
+        let pending = self.core_data_mut(core_index)?.source_breakpoints.clone();
+        if !pending.is_empty() {
+            let responses = self
+                .replace_source_breakpoints(core_index, None, pending, adapter)
+                .await?;
+            for breakpoint in responses {
+                adapter.send_event(
+                    "breakpoint",
+                    Some(BreakpointEventBody {
+                        breakpoint,
+                        reason: "changed".into(),
+                    }),
+                )?;
+            }
+        }
         let (old_addrs, pending) = {
             let Some(core_data) = self.core_data_opt(core_index) else {
                 return Ok(());
@@ -429,14 +561,32 @@ impl SessionData {
             match result {
                 Ok(verified) => to_set.push((verified.address, source, verified.source_location)),
                 Err(error) => {
-                    return Err(DebuggerError::Other(anyhow!(
-                        "Failed to recompute breakpoint at {location:?} in {source:?}. Error: {error}"
-                    )));
+                    tracing::warn!(?location, ?source, %error, "Could not restore REPL source breakpoint after rebuild");
                 }
             }
         }
+        let core = self.core_data_mut(core_index)?;
+        let retained: HashSet<_> = core
+            .source_breakpoints
+            .iter()
+            .flat_map(|bp| bp.addresses.iter().copied())
+            .chain(
+                core.breakpoints
+                    .iter()
+                    .filter(|bp| {
+                        matches!(bp.breakpoint_type, BreakpointType::InstructionBreakpoint)
+                    })
+                    .map(|bp| bp.address),
+            )
+            .collect();
         self.backend
-            .clear_hw_breakpoints(core_index, old_addrs)
+            .clear_hw_breakpoints(
+                core_index,
+                old_addrs
+                    .into_iter()
+                    .filter(|address| !retained.contains(address))
+                    .collect(),
+            )
             .await
             .map_err(DebuggerError::ProbeRs)?;
         if let Ok(core_data) = self.core_data_mut(core_index) {
@@ -464,6 +614,87 @@ impl SessionData {
             }
         }
         Ok(())
+    }
+
+    /// Replace the logical breakpoints for one source, or all source breakpoints on restart.
+    pub(crate) async fn replace_source_breakpoints(
+        &mut self,
+        core_index: usize,
+        path: Option<&str>,
+        mut pending: Vec<LogicalSourceBreakpoint>,
+        adapter: &DebugAdapter,
+    ) -> Result<Vec<Breakpoint>, DebuggerError> {
+        let replaces =
+            |bp: &LogicalSourceBreakpoint| path.is_none_or(|path| bp.requested.path == path);
+        let resolved = if pending.is_empty() {
+            vec![]
+        } else {
+            self.backend
+                .resolve_source_breakpoints(pending.iter().map(|bp| bp.requested.clone()).collect())
+                .await?
+                .into_iter()
+                .map(|result| result.map(|breakpoint| vec![breakpoint]))
+                .collect()
+        };
+        if resolved.len() != pending.len() {
+            return Err(anyhow!(
+                "Server returned the wrong number of source breakpoint resolutions"
+            )
+            .into());
+        }
+        let core = self.core_data_mut(core_index)?;
+        let retained: HashSet<_> = core
+            .source_breakpoints
+            .iter()
+            .filter(|bp| !replaces(bp))
+            .flat_map(|bp| bp.addresses.iter().copied())
+            .chain(core.breakpoints.iter().map(|bp| bp.address))
+            .collect();
+        let clear: HashSet<_> = core
+            .source_breakpoints
+            .iter()
+            .filter(|bp| replaces(bp))
+            .flat_map(|bp| bp.addresses.iter().copied())
+            .filter(|address| !retained.contains(address))
+            .collect();
+        if !clear.is_empty() {
+            self.backend
+                .clear_hw_breakpoints(core_index, clear.into_iter().collect())
+                .await?;
+        }
+        self.core_data_mut(core_index)?
+            .source_breakpoints
+            .retain(|bp| !replaces(bp));
+        let addresses: Vec<_> = resolved
+            .iter()
+            .filter_map(|result| result.as_ref().ok())
+            .flatten()
+            .map(|bp| bp.address)
+            .collect();
+        let mut results = if addresses.is_empty() {
+            vec![]
+        } else {
+            self.backend
+                .set_hw_breakpoints(core_index, addresses)
+                .await?
+        }
+        .into_iter();
+        let responses = pending
+            .iter_mut()
+            .zip(resolved)
+            .map(|(bp, resolution)| {
+                bp.response(
+                    resolution,
+                    &mut results,
+                    adapter.lines_start_at_1,
+                    adapter.columns_start_at_1,
+                )
+            })
+            .collect();
+        self.core_data_mut(core_index)?
+            .source_breakpoints
+            .extend(pending);
+        Ok(responses)
     }
 
     /// Publish server-owned debug info from a prior [`ResolvedUpload`].
@@ -516,7 +747,8 @@ impl SessionData {
             preserve_focus_hint: Some(false),
             text: None,
             all_threads_stopped: Some(debug_adapter.all_cores_halted),
-            hit_breakpoint_ids: None,
+            hit_breakpoint_ids: self.core_data[cd_idx]
+                .hit_source_breakpoint_ids(status, program_counter),
         });
         debug_adapter.send_event("stopped", event_body)?;
         tracing::trace!("Notified DAP client that the core halted: {:?}", status);
@@ -986,6 +1218,7 @@ fn build_core_data(
         target_name: format!("{}-{}", core_configuration.core_index, target_name),
         stack_frames: vec![],
         breakpoints: vec![],
+        source_breakpoints: vec![],
         rtt_scan_ranges: WireScanRegion::Ranges(vec![]),
         rtt_connection: None,
         defmt_state: None,

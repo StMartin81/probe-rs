@@ -846,7 +846,9 @@ impl Debugger {
                 session_data
                     .reload_debug_info_resolved(&target_core_config, &upload)
                     .await?;
-                session_data.recompute_breakpoints(core_index).await?;
+                session_data
+                    .recompute_breakpoints(core_index, debug_adapter)
+                    .await?;
                 session_data.load_rtt_location(&self.config)?;
             }
         }
