@@ -638,6 +638,18 @@ impl Debugger {
         client: &RpcClient,
         timestamp_offset: UtcOffset,
     ) -> Result<SessionData, DebuggerError> {
+        if launch_attach_request
+            .arguments
+            .as_ref()
+            .is_some_and(|args| {
+                args.get("symbolFiles").is_some() || args.get("symbolFilesData").is_some()
+            })
+        {
+            return Err(anyhow!(
+                "symbolFiles and symbolFilesData belong inside coreConfigs entries"
+            )
+            .into());
+        }
         self.config = get_arguments(debug_adapter, launch_attach_request)?;
 
         self.config
@@ -652,8 +664,8 @@ impl Debugger {
         // case there is nothing to drop here — `debug_session_impl` already cleared it.
         self.uploaded_files = None;
 
-        // In `remote_server_mode`, decode any client-supplied file payloads (program binary, SVD,
-        // chip description) and rewrite the corresponding path fields to point at session-scoped
+        // In `remote_server_mode`, decode client-supplied file payloads (program binary, symbol
+        // files, SVD, chip description) and rewrite their paths to point at session-scoped
         // temporary files. In local mode this is a no-op. Must run before `validate_config_files`
         // so that the subsequent `is_file()` checks see the materialized paths.
         if self.config.remote_server_mode {
@@ -777,75 +789,52 @@ impl Debugger {
                 )));
             };
 
-            let flash_new_binary = match self.binary_timestamp {
-                Some(check_current_binary_timestamp) => match get_file_timestamp(&path_to_elf) {
-                    Some(new_binary_timestamp) => {
-                        if new_binary_timestamp > check_current_binary_timestamp {
-                            self.binary_timestamp = Some(new_binary_timestamp);
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    None => {
-                        tracing::warn!(
-                            "Could not get timestamp for new binary. Assuming it is new."
-                        );
-                        true
-                    }
-                },
-                None => {
-                    self.binary_timestamp = get_file_timestamp(&path_to_elf);
-                    true
-                }
+            let timestamp = get_file_timestamp(&path_to_elf);
+            let flash_new_binary = match (self.binary_timestamp, timestamp) {
+                (Some(previous), Some(current)) => current > previous,
+                _ => true,
             };
             if flash_new_binary {
-                // If there is a new binary as part of a restart, there are some key things that
-                // need to be 'reset' for things to work properly.
                 let core_index = target_core_config.core_index;
-                // Reborrow `self.config.core_configs[0]` by cloning the
-                // relevant entry so we can call mutating methods on
-                // `session_data`.
-                let target_core_config = target_core_config.clone();
-                // Resolve the upload once so flash and debug-info publication
-                // share the same bytes.
-                let upload = session_data
-                    .backend
-                    .session_interface()
-                    .resolve_upload(&path_to_elf)
-                    .await
-                    .map_err(|error| {
-                        DebuggerError::Other(anyhow!(
-                            "Failed to resolve program binary upload: {error}"
-                        ))
-                    })?;
+                let session = session_data.backend.session_interface();
+                let upload = match session.prepare_debug_info_update(&path_to_elf).await {
+                    Ok(upload) => upload,
+                    Err(error) => {
+                        // No flash or symbol replacement has occurred; the client can retry.
+                        debug_adapter.send_error_response(
+                            request,
+                            &DebuggerError::Other(anyhow!(
+                                "Cannot restart with new program binary: {error}"
+                            )),
+                        )?;
+                        return Ok(());
+                    }
+                };
+                if let Err(error) = session.clear_core_debug_state(core_index as u32).await {
+                    let _ = session.finish_debug_info_update(false).await;
+                    return Err(anyhow!(
+                        "Failed to clear server debug state before reflash: {error}"
+                    )
+                    .into());
+                }
                 if let Ok(core_data) = session_data.core_data_mut(core_index) {
                     // Reflashing changes the target image. Do not retain
                     // frame ids from the pre-flash server unwind.
                     core_data.invalidate_stack_frame_cache();
                 }
-                // Flashing can partially mutate the target before returning
-                // an error. Invalidate server-derived frame/variable handles
-                // first so no failure path can expose pre-flash state.
-                session_data
-                    .backend
-                    .session_interface()
-                    .clear_core_debug_state(core_index as u32)
-                    .await
-                    .map_err(|error| {
-                        DebuggerError::Other(anyhow!(
-                            "Failed to clear server debug state before reflash: {error}"
-                        ))
-                    })?;
-
-                Self::flash_resolved(&self.config, &upload, debug_adapter, request, session_data)
-                    .await?;
-
-                // Publish the new server-owned DWARF only after flashing
-                // succeeds, then recompute source breakpoints through RPC.
-                session_data
-                    .reload_debug_info_resolved(&target_core_config, &upload)
-                    .await?;
+                let flashed = Self::flash_resolved(
+                    &self.config,
+                    &upload,
+                    debug_adapter,
+                    request,
+                    session_data,
+                )
+                .await;
+                let finish = session.finish_debug_info_update(flashed.is_ok()).await;
+                flashed?;
+                finish
+                    .map_err(|error| anyhow!("Failed to publish prepared debug info: {error}"))?;
+                self.binary_timestamp = timestamp;
                 session_data
                     .recompute_breakpoints(core_index, debug_adapter)
                     .await?;
@@ -1110,7 +1099,17 @@ impl Debugger {
         }
 
         // Reply to Initialize with `Capabilities`.
-        let capabilities = dap_capabilities();
+        #[derive(Debug, serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct InitializeCapabilities {
+            #[serde(flatten)]
+            standard: Capabilities,
+            supports_symbol_files: bool,
+        }
+        let capabilities = InitializeCapabilities {
+            standard: dap_capabilities(),
+            supports_symbol_files: true,
+        };
         debug_adapter.send_response(&initialize_request, Ok(Some(capabilities)))?;
 
         self.debug_logger.flush_to_dap(debug_adapter)?;
@@ -1129,10 +1128,10 @@ mod test {
             dap::{
                 adapter::DebugAdapter,
                 dap_types::{
-                    Capabilities, ContinuedEventBody, DisassembleArguments,
-                    DisassembleResponseBody, DisassembledInstruction, DisconnectArguments,
-                    ErrorResponseBody, InitializeRequestArguments, Message, OutputEventBody,
-                    Request, Response, Source, Thread, ThreadsResponseBody, VariablesArguments,
+                    ContinuedEventBody, DisassembleArguments, DisassembleResponseBody,
+                    DisassembledInstruction, DisconnectArguments, ErrorResponseBody,
+                    InitializeRequestArguments, Message, OutputEventBody, Request, Response,
+                    Source, Thread, ThreadsResponseBody, VariablesArguments,
                 },
             },
             protocol::ProtocolAdapter,
@@ -1159,8 +1158,10 @@ mod test {
     /// Helper function to get the expected capabilities for the debugger
     ///
     /// `Capabilities::default()` is not const, so this can't just be a constant.
-    fn expected_capabilities() -> Capabilities {
-        super::dap_capabilities()
+    fn expected_capabilities() -> serde_json::Value {
+        let mut value = serde_json::to_value(super::dap_capabilities()).unwrap();
+        value["supportsSymbolFiles"] = serde_json::Value::Bool(true);
+        value
     }
 
     #[test]

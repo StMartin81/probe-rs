@@ -110,6 +110,7 @@ pub struct SessionTargetMetadata {
 pub struct RpcBackend {
     client: RpcClient,
     sessid: Key<Session>,
+    has_symbol_files: bool,
     pub(crate) target_metadata: SessionTargetMetadata,
     /// Per-core metadata cached at attach-time so static-property methods
     /// (register file, architecture, ...) need no round trip.
@@ -197,6 +198,7 @@ impl RpcBackend {
         sessid: Key<Session>,
         target_metadata: SessionTargetMetadata,
         per_core: Vec<CorePerAttachInfo>,
+        has_symbol_files: bool,
     ) -> Self {
         let cores = target_metadata.cores.clone();
         let core_metadata = cores
@@ -219,6 +221,7 @@ impl RpcBackend {
         Self {
             client,
             sessid,
+            has_symbol_files,
             target_metadata,
             core_metadata,
         }
@@ -282,26 +285,41 @@ impl RpcBackend {
     pub(crate) async fn resolve_source_breakpoints(
         &self,
         locations: Vec<SourceBreakpointLocation>,
-    ) -> Result<Vec<Result<VerifiedBreakpoint, String>>, Error> {
-        let resolved = self
-            .session_interface()
-            .resolve_source_breakpoints(locations)
-            .await
-            .map_err(rpc_err)?;
+    ) -> Result<Vec<Result<Vec<VerifiedBreakpoint>, String>>, Error> {
+        let session = self.session_interface();
+        let resolved = if self.has_symbol_files {
+            session
+                .resolve_breakpoint_locations(locations)
+                .await
+                .map_err(rpc_err)?
+        } else {
+            session
+                .resolve_source_breakpoints(locations)
+                .await
+                .map_err(rpc_err)?
+                .into_iter()
+                .map(
+                    |resolution| probe_rs_rpc::breakpoints::BreakpointLocations {
+                        breakpoints: resolution.breakpoint.into_iter().collect(),
+                        error: resolution.error,
+                    },
+                )
+                .collect()
+        };
         Ok(resolved
             .into_iter()
-            .map(
-                |resolution| match (resolution.breakpoint, resolution.error) {
-                    (Some(breakpoint), _) => Ok(VerifiedBreakpoint {
+            .map(|resolution| match resolution.error {
+                None if !resolution.breakpoints.is_empty() => Ok(resolution
+                    .breakpoints
+                    .into_iter()
+                    .map(|breakpoint| VerifiedBreakpoint {
                         address: breakpoint.address,
                         source_location: from_wire_source_location(breakpoint.source_location),
-                    }),
-                    (None, Some(error)) => Err(error),
-                    (None, None) => {
-                        Err("Server returned an empty breakpoint resolution.".to_string())
-                    }
-                },
-            )
+                    })
+                    .collect()),
+                Some(error) => Err(error),
+                None => Err("Server returned an empty breakpoint resolution.".to_string()),
+            })
             .collect())
     }
 

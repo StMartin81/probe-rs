@@ -63,8 +63,6 @@ pub enum DebuggerError {
     SerdeError(#[from] serde_json::Error),
     #[error(transparent)]
     StdIO(#[from] std::io::Error),
-    #[error("Unable to open probe{}", .0.map(|s| format!(": {s}")).as_deref().unwrap_or("."))]
-    UnableToOpenProbe(Option<&'static str>),
     #[error("Request not implemented")]
     Unimplemented,
 }

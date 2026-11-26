@@ -318,6 +318,8 @@ impl Cmd {
                         core_index: self.shared.core,
                         program_binary: self.binary.clone(),
                         program_binary_data: None,
+                        symbol_files: Vec::new(),
+                        symbol_files_data: None,
                         svd_file: None,
                         svd_file_data: None,
                         rtt_config: RttConfig {

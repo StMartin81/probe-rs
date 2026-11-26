@@ -29,7 +29,7 @@ use probe_rs_debug::{ColumnType, SourceLocation, VerifiedBreakpoint};
 use probe_rs_rpc::breakpoints::SourceBreakpointLocation;
 use probe_rs_rpc::format::FormatKind;
 use probe_rs_rpc::rtt_client::ScanRegion as WireScanRegion;
-use probe_rs_rpc_client::{ResolvedUpload, RpcClient, SessionInterface};
+use probe_rs_rpc_client::{RpcClient, SessionInterface};
 use std::{any::Any, collections::HashSet, env::set_current_dir, path::Path};
 use time::UtcOffset;
 
@@ -259,7 +259,17 @@ impl SessionData {
             });
         }
 
-        let mut backend = RpcBackend::new(client.clone(), sessid, target_metadata, per_core);
+        let has_symbol_files = config
+            .core_configs
+            .first()
+            .is_some_and(|core| !core.symbol_files.is_empty());
+        let mut backend = RpcBackend::new(
+            client.clone(),
+            sessid,
+            target_metadata,
+            per_core,
+            has_symbol_files,
+        );
 
         let core_data_vec = initialize_core_data(&mut backend, config)?;
         for core_config in config.core_configs.iter() {
@@ -268,22 +278,23 @@ impl SessionData {
                 .await?;
         }
 
-        // Eagerly populate the authoritative server-side `DebugInfo` so
-        // consumers can resolve source locations before the first halt. Use
-        // the first configured core's binary: the accepted single-core model
-        // still caches one `DebugInfo` per session (multi-core is deferred).
-        if let Some(Some(path)) = config
-            .core_configs
-            .first()
-            .map(|c| c.program_binary.as_deref())
-        {
-            backend
-                .session_interface()
-                .load_debug_info(path.to_path_buf())
-                .await
-                .map_err(|e| {
-                    DebuggerError::Other(anyhow::anyhow!("Failed to load debug info: {e}"))
-                })?;
+        // Resolve sources before the first halt, independently of flashing.
+        if let Some(core) = config.core_configs.first() {
+            let session = backend.session_interface();
+            let result = if !core.symbol_files.is_empty() {
+                session
+                    .load_symbol_files(
+                        core.core_index as u32,
+                        core.program_binary.as_deref(),
+                        &core.symbol_files,
+                    )
+                    .await
+            } else if let Some(path) = &core.program_binary {
+                session.load_debug_info(path.clone()).await
+            } else {
+                Ok(())
+            };
+            result.map_err(|e| anyhow!("Failed to load debug info: {e}"))?;
         }
 
         let mut this = SessionData {
@@ -559,7 +570,12 @@ impl SessionData {
         let mut to_set = Vec::with_capacity(resolved.len());
         for ((source, location), result) in pending.into_iter().zip(resolved) {
             match result {
-                Ok(verified) => to_set.push((verified.address, source, verified.source_location)),
+                Ok(verified) => {
+                    // The REPL's address-oriented break command tracks its first match.
+                    if let Some(verified) = verified.into_iter().next() {
+                        to_set.push((verified.address, source, verified.source_location));
+                    }
+                }
                 Err(error) => {
                     tracing::warn!(?location, ?source, %error, "Could not restore REPL source breakpoint after rebuild");
                 }
@@ -632,9 +648,6 @@ impl SessionData {
             self.backend
                 .resolve_source_breakpoints(pending.iter().map(|bp| bp.requested.clone()).collect())
                 .await?
-                .into_iter()
-                .map(|result| result.map(|breakpoint| vec![breakpoint]))
-                .collect()
         };
         if resolved.len() != pending.len() {
             return Err(anyhow!(
@@ -695,35 +708,6 @@ impl SessionData {
             .source_breakpoints
             .extend(pending);
         Ok(responses)
-    }
-
-    /// Publish server-owned debug info from a prior [`ResolvedUpload`].
-    pub(crate) async fn reload_debug_info_resolved(
-        &mut self,
-        core_configuration: &CoreConfig,
-        upload: &ResolvedUpload,
-    ) -> Result<(), DebuggerError> {
-        let Some(core_data_index) = self
-            .core_data
-            .iter()
-            .position(|core_data| core_data.core_index == core_configuration.core_index)
-        else {
-            return Err(DebuggerError::UnableToOpenProbe(Some(
-                "No core at the specified index.",
-            )));
-        };
-
-        self.backend
-            .session_interface()
-            .load_debug_info_resolved(upload)
-            .await
-            .map_err(|error| {
-                DebuggerError::Other(anyhow!("Failed to reload server debug info: {error}"))
-            })?;
-
-        let core_data = &mut self.core_data[core_data_index];
-        core_data.invalidate_stack_frame_cache();
-        Ok(())
     }
 
     /// Emit the `stopped` event for a halted core without a live `Core`: the

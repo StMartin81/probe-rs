@@ -95,6 +95,7 @@ impl SessionConfig {
         &self,
         requested_target_session_type: TargetSessionType,
     ) -> Result<(), DebuggerError> {
+        self.validate_symbol_file_options()?;
         // Disallow flashing if the `attach` request type is used.
         if requested_target_session_type == TargetSessionType::AttachRequest
             && (self.flashing_config.flashing_enabled
@@ -104,6 +105,35 @@ impl SessionConfig {
         {
             let message = "Please do not use any of the `flashing_enabled`, `reset_after_flashing`, halt_after_reset`, `full_chip_erase`, or `restore_unwritten_bytes` options when using `attach` request type.";
             return Err(DebuggerError::Other(anyhow!(message)));
+        }
+
+        Ok(())
+    }
+
+    fn validate_symbol_file_options(&self) -> Result<(), DebuggerError> {
+        for core in &self.core_configs {
+            if !core.symbol_files.is_empty() && self.core_configs.len() != 1 {
+                return Err(anyhow!("symbolFiles requires exactly one debugged core").into());
+            }
+            if core
+                .symbol_files
+                .iter()
+                .any(|path| path.as_os_str().is_empty())
+            {
+                return Err(anyhow!("symbolFiles must not contain empty paths").into());
+            }
+            match (&core.symbol_files_data, self.remote_server_mode) {
+                (Some(_), false) => {
+                    return Err(anyhow!("symbolFilesData requires remoteServerMode").into());
+                }
+                (data, true) if data.as_ref().map_or(0, Vec::len) != core.symbol_files.len() => {
+                    return Err(anyhow!(
+                        "symbolFilesData must contain one entry per symbolFiles path"
+                    )
+                    .into());
+                }
+                _ => {}
+            }
         }
         Ok(())
     }
@@ -136,6 +166,14 @@ impl SessionConfig {
 
         for core_config in &mut self.core_configs {
             let core_index = core_config.core_index;
+            if let Some(data) = core_config.symbol_files_data.take() {
+                for (index, (path, data)) in
+                    core_config.symbol_files.iter_mut().zip(data).enumerate()
+                {
+                    let role = format!("core-{core_index}-symbol-{index}");
+                    *path = uploaded_files.materialize(&role, path, &data)?;
+                }
+            }
             if let Some(data) = core_config.program_binary_data.take() {
                 let hint = core_config
                     .program_binary
@@ -163,6 +201,14 @@ impl SessionConfig {
         self.cwd = self.resolve_cwd()?;
 
         for target_core_config in &mut self.core_configs {
+            for path in &mut target_core_config.symbol_files {
+                let resolved = get_absolute_path(self.cwd.as_ref(), Some(path))?
+                    .ok_or_else(|| anyhow!("Empty symbolFiles path"))?;
+                if !resolved.is_file() {
+                    return Err(anyhow!("Invalid symbolFiles path '{}'", resolved.display()).into());
+                }
+                *path = resolved;
+            }
             // Update the `program_binary` and validate that the file exists.
             target_core_config.program_binary = match get_absolute_path(
                 self.cwd.as_ref(),
@@ -275,7 +321,66 @@ impl SessionConfig {
     }
 }
 
-/// If the path to the program to be debugged is relative, we join if with the cwd.
+#[cfg(test)]
+mod symbol_files_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn remote_symbol_files_are_paired_by_index_even_with_matching_basenames() {
+        let mut config: SessionConfig = serde_json::from_value(json!({
+            "remoteServerMode": true,
+            "coreConfigs": [{
+                "symbolFiles": ["first/app.elf", "second/app.elf"],
+                "symbolFilesData": ["YQ==", "Yg=="]
+            }]
+        }))
+        .unwrap();
+        config
+            .validate_configuration_option_compatibility(TargetSessionType::AttachRequest)
+            .unwrap();
+        let mut uploads = UploadedFiles::new().unwrap();
+        config.materialize_uploaded_files(&mut uploads).unwrap();
+        config.validate_config_files().unwrap();
+        let core = &config.core_configs[0];
+        assert_ne!(core.symbol_files[0], core.symbol_files[1]);
+        assert_eq!(std::fs::read(&core.symbol_files[0]).unwrap(), b"a");
+        assert_eq!(std::fs::read(&core.symbol_files[1]).unwrap(), b"b");
+        assert!(core.symbol_files_data.is_none());
+    }
+
+    #[test]
+    fn invalid_symbol_file_options_are_rejected() {
+        for (remote, cores) in [
+            (true, json!([{ "symbolFiles": ["not-a-server-path.elf"] }])),
+            (
+                true,
+                json!([{ "symbolFiles": ["a.elf"], "symbolFilesData": ["YQ==", "Yg=="] }]),
+            ),
+            (
+                false,
+                json!([{ "symbolFiles": ["a.elf"], "symbolFilesData": ["YQ=="] }]),
+            ),
+            (
+                false,
+                json!([{ "symbolFiles": ["a.elf"] }, { "coreIndex": 1 }]),
+            ),
+            (false, json!([{ "symbolFiles": [""] }])),
+        ] {
+            let config: SessionConfig = serde_json::from_value(json!({
+                "remoteServerMode": remote, "coreConfigs": cores
+            }))
+            .unwrap();
+            assert!(
+                config
+                    .validate_configuration_option_compatibility(TargetSessionType::LaunchRequest)
+                    .is_err()
+            );
+        }
+    }
+}
+
+/// Join a relative path with the configured working directory.
 fn get_absolute_path(
     configured_cwd: Option<&PathBuf>,
     os_file_to_validate: Option<&PathBuf>,
@@ -340,12 +445,19 @@ pub struct CoreConfig {
     #[serde(default)]
     pub(crate) core_index: usize,
 
-    /// Binary to debug as a path. Relative to `cwd`, or fully qualified.
+    /// Flash and RTT input, and primary symbol source.
     pub(crate) program_binary: Option<PathBuf>,
 
     /// Base64-encoded contents of `program_binary`, supplied by the DAP client when
     /// `remote_server_mode` is enabled. See [`SessionConfig::chip_description_data`] for details.
     pub(crate) program_binary_data: Option<String>,
+
+    /// Supplemental linked ELFs at their executable VMAs. Never flashed or scanned for RTT.
+    #[serde(default)]
+    pub(crate) symbol_files: Vec<PathBuf>,
+
+    /// Remote DAP transport: one base64 string per `symbol_files` entry, in the same order.
+    pub(crate) symbol_files_data: Option<Vec<String>>,
 
     /// CMSIS-SVD file for the target. Relative to `cwd`, or fully qualified.
     pub(crate) svd_file: Option<PathBuf>,

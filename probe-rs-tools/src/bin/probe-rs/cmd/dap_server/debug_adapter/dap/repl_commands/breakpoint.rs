@@ -126,7 +126,10 @@ async fn resolve_one_source_breakpoint(
                 "Server returned no source breakpoint resolution.".to_string(),
             )
         })?
-        .map_err(DebuggerError::UserMessage)
+        .map_err(DebuggerError::UserMessage)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| DebuggerError::UserMessage("No source breakpoint locations".into()))
 }
 
 async fn create_breakpoint<'a>(

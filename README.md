@@ -69,6 +69,14 @@ We have implemented the [Microsoft Debug Adapter Protocol (DAP)](https://microso
 
 The probe-rs website includes [VSCode configuration instructions](https://probe.rs/docs/tools/debugger).
 
+For a single debugged core, set `coreConfigs[].symbolFiles` to load supplemental
+symbols from linked ELFs alongside the primary `programBinary` ELF. Images are
+used at their linked executable addresses and must not overlap. Only
+`programBinary` is flashed or scanned for RTT. Restart keeps the loaded
+supplemental symbols and rejects an overlapping replacement primary before
+flashing it. In `remoteServerMode`, provide one base64-encoded upload in
+`coreConfigs[].symbolFilesData` for each `symbolFiles` entry, in the same order.
+
 ## Usage Examples
 
 ### Using a Linux host as an SWD probe

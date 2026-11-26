@@ -182,6 +182,137 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dap_keeps_primary_and_two_supplemental_symbol_images_across_reload() {
+        use crate::cmd::dap_server::server::{
+            configuration::{CoreConfig, SessionConfig},
+            session_data::SessionData,
+        };
+        use probe_rs_rpc::breakpoints::SourceBreakpointLocation;
+        use time::UtcOffset;
+
+        let lister = Arc::new(TestLister::new());
+        lister.probes.lock().unwrap().push(fake_probe("multi-elf"));
+        let primary = program_binary();
+        let dir = tempfile::tempdir().unwrap();
+        let supplements = ["RP2040_full_unwind.elf", "stm32u585_hardfault_fp.elf"].map(|name| {
+            let path = dir.path().join(name);
+            std::fs::copy(primary.with_file_name(name), &path).unwrap();
+            path
+        });
+
+        with_test_lister_rpc(lister, async |client| {
+            let mut config = SessionConfig {
+                chip: Some(TEST_CHIP_NAME.into()),
+                core_configs: vec![CoreConfig {
+                    program_binary: Some(primary.clone()),
+                    symbol_files: supplements.to_vec(),
+                    ..CoreConfig::default()
+                }],
+                ..SessionConfig::default()
+            };
+            let session =
+                SessionData::new_rpc_backed(client, &mut config, UtcOffset::UTC, None).await?;
+            let addresses = vec![0x25c, 0x10000388, 0x080008b8];
+            let initial = session
+                .backend
+                .resolve_source_locations(addresses.clone())
+                .await?;
+            let [Some(primary_source), Some(_), Some(_)] = initial.as_slice() else {
+                panic!("expected a source location from each image: {initial:?}");
+            };
+            let matches = session
+                .backend
+                .resolve_source_breakpoints(vec![SourceBreakpointLocation {
+                    path: primary_source.path.to_path().display().to_string(),
+                    line: 49,
+                    column: None,
+                }])
+                .await?;
+            let [Ok(matches)] = matches.as_slice() else {
+                panic!("expected a resolved source breakpoint: {matches:?}");
+            };
+            let resolved_addresses: Vec<_> = matches.iter().map(|bp| bp.address).collect();
+            assert!(
+                resolved_addresses.starts_with(&[0x272, 0x1000039c]),
+                "{resolved_addresses:x?}"
+            );
+
+            let rpc = session.backend.session_interface();
+            let overlapping = rpc
+                .prepare_debug_info_update(&supplements[0])
+                .await
+                .unwrap_err();
+            assert!(
+                overlapping.to_string().contains("overlaps"),
+                "{overlapping}"
+            );
+            assert!(rpc.finish_debug_info_update(true).await.is_err());
+            assert_eq!(
+                session
+                    .backend
+                    .resolve_source_locations(addresses.clone())
+                    .await?,
+                initial
+            );
+            for path in &supplements {
+                std::fs::remove_file(path)?;
+            }
+            let changed = dir.path().join("updated.elf");
+            let replacement = primary.with_file_name("nRF52833_xxAA_hardfault_from_usagefault.elf");
+            std::fs::copy(&replacement, &changed)?;
+            let old = session
+                .backend
+                .resolve_source_locations(vec![0x17e])
+                .await?;
+            let snapshot = rpc.prepare_debug_info_update(&changed).await?;
+            rpc.finish_debug_info_update(false).await?;
+            assert!(rpc.finish_debug_info_update(true).await.is_err());
+            assert_eq!(
+                session
+                    .backend
+                    .resolve_source_locations(vec![0x17e])
+                    .await?,
+                old
+            );
+
+            let second_snapshot = rpc.prepare_debug_info_update(&changed).await?;
+            rpc.clear_core_debug_state(0).await?;
+            assert_eq!(snapshot.server_path(), second_snapshot.server_path());
+            std::fs::remove_file(&changed)?;
+            // This test uses in-process RPC, so it can also inspect the flash input.
+            struct LocalAccess;
+            impl probe_rs_rpc::file::FileAccess for LocalAccess {
+                fn check(&self, _: &str) -> probe_rs_rpc::RpcResult<()> {
+                    Ok(())
+                }
+            }
+            let flash_input = second_snapshot.server_path().checked(&LocalAccess).unwrap();
+            assert_eq!(std::fs::read(flash_input)?, std::fs::read(&replacement)?);
+            assert_eq!(
+                session
+                    .backend
+                    .resolve_source_locations(vec![0x17e])
+                    .await?,
+                old
+            );
+            rpc.finish_debug_info_update(true).await?;
+            let actual = session
+                .backend
+                .resolve_source_locations(vec![0x17e, addresses[1], addresses[2]])
+                .await?;
+            let expected =
+                probe_rs_debug::DebugInfo::from_file(replacement)?.get_source_location(0x17e);
+            assert!(expected.is_some());
+            assert_ne!(old[0], expected);
+            assert_eq!(actual[0], expected);
+            assert_eq!(actual[1..], initial[1..]);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn rebuild_keeps_unresolved_logical_ids_and_drops_unresolved_repl_breakpoints()
     -> Result<()> {
         use crate::cmd::dap_server::{
