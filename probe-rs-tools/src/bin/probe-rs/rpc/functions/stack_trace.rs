@@ -1,9 +1,7 @@
-use std::sync::Arc;
-
 use postcard_rpc::header::VarHeader;
-use probe_rs::{CoreInterface, Error};
+use probe_rs::{Core, CoreInterface, CoreType, Error};
 use probe_rs_debug::{
-    DebugInfo, DebugRegisters, StackFrame, VariableCache, exception_handler_for_core,
+    DebugInfo, DebugInfoSet, DebugRegisters, StackFrame, exception_handler_for_core,
 };
 use probe_rs_rpc::stack_trace::{
     LoadDebugInfoRequest, LoadDebugInfoResponse, RichStackTrace, RichStackTraceFrame,
@@ -14,7 +12,7 @@ use probe_rs_rpc::stack_trace::{
 
 use crate::rpc::functions::{RpcContext, convert::lift};
 
-/// Eagerly load and cache the authoritative server-side [`DebugInfo`] for a
+/// Eagerly load and cache the authoritative server-side [`DebugInfoSet`] for a
 /// session, keyed by `sessid`, so consumers can resolve source locations
 /// before the first halt.
 ///
@@ -29,15 +27,37 @@ pub async fn load_debug_info(
     let path = request.path.checked(ctx)?;
     let debug_info = DebugInfo::from_file(path).map_err(|e| e.to_string())?;
     ctx.with_server_debug_state_mut(request.sessid, |state| {
-        state.replace_debug_info(debug_info);
+        state.replace_debug_info(DebugInfoSet::single(debug_info));
     })
     .await;
     Ok(())
 }
 
-/// Shared per-core unwind loop used by [`take_stack_trace`]. Returns
-/// `(core_index, frames)` pairs, where each `StackFrame` is converted to `F`
-/// via `F::from`.
+fn unwind_core(
+    core: &mut Core<'_>,
+    core_type: CoreType,
+    debug_info: Option<&DebugInfoSet>,
+    stack_frame_limit: usize,
+) -> Result<Vec<StackFrame>, Error> {
+    let registers = DebugRegisters::from_core(core);
+    let exception_handler = exception_handler_for_core(core_type);
+    let instruction_set = core.instruction_set().ok();
+    let empty = DebugInfo::empty(core.endianness()?);
+    // Without DWARF for a PC, the fallback unwinder can still use the core's registers.
+    empty.unwind_with(
+        core,
+        registers,
+        exception_handler.as_ref(),
+        instruction_set,
+        stack_frame_limit,
+        |pc| {
+            debug_info
+                .and_then(|set| set.at_address(pc))
+                .unwrap_or(&empty)
+        },
+    )
+}
+
 async fn unwind_all_cores(
     ctx: &mut RpcContext,
     request: &TakeStackTraceRequest,
@@ -45,7 +65,7 @@ async fn unwind_all_cores(
     let path = request.path.checked(ctx)?;
     let mut session = ctx.session(request.sessid).await;
 
-    let Some(debug_info) = DebugInfo::from_file(path).ok() else {
+    let Some(debug_info) = DebugInfo::from_file(path).ok().map(DebugInfoSet::single) else {
         Err("No debug info found.")?
     };
 
@@ -58,14 +78,10 @@ async fn unwind_all_cores(
                 Err(e) => return Err(e),
             };
 
-            let initial_registers = DebugRegisters::from_core(&mut core);
-            let exception_interface = exception_handler_for_core(core_type);
-            let instruction_set = core.instruction_set().ok();
-            let stack_frames = debug_info.unwind(
+            let stack_frames = unwind_core(
                 &mut core,
-                initial_registers,
-                exception_interface.as_ref(),
-                instruction_set,
+                core_type,
+                Some(&debug_info),
                 request.stack_frame_limit as usize,
             )?;
 
@@ -100,9 +116,8 @@ pub async fn take_stack_trace(
 /// `id` handles, so an RPC-backed
 /// DAP client can resolve `scopes`/`variables` server-side.
 ///
-/// Requires preloaded session debug state from [`load_debug_info`]. Missing
-/// state is a deterministic lifecycle error; no path upload or fallback
-/// DWARF parsing is performed here.
+/// Uses session debug state from [`load_debug_info`] when available. Otherwise,
+/// unwinds without symbols; no path upload or fallback DWARF parsing is performed.
 pub async fn take_rich_stack_trace(
     ctx: &mut RpcContext,
     _header: VarHeader,
@@ -114,14 +129,7 @@ pub async fn take_rich_stack_trace(
 
     let mut session = ctx.session(request.sessid).await;
 
-    // Per core: unwind, build locals via `get_stackframe_info`, build the
-    // static scope cache.
-    let cores: Vec<(
-        u32,
-        Vec<StackFrame>,
-        VariableCache,
-        Vec<RichStackTraceFrame>,
-    )> = lift(session.halted_access(|session| {
+    let cores = lift(session.halted_access(|session| {
         let mut cores = Vec::new();
         for (idx, core_type) in session.list_cores() {
             if let Some(requested_core) = request.core
@@ -136,55 +144,12 @@ pub async fn take_rich_stack_trace(
                 Err(e) => return Err(e),
             };
 
-            // Sessions attached without a program binary have no DWARF. Unwind anyway: the
-            // fallback unwinder still walks the call stack, reporting each frame's program
-            // counter without a name or source location.
-            let debug_info = match &debug_info {
-                Some(debug_info) => debug_info.clone(),
-                None => Arc::new(DebugInfo::empty(core.endianness()?)),
-            };
-
-            let initial_registers = DebugRegisters::from_core(&mut core);
-            let exception_interface = exception_handler_for_core(core_type);
-            let instruction_set = core.instruction_set().ok();
-            let mut stack_frames = debug_info.unwind(
+            let stack_frames = unwind_core(
                 &mut core,
-                initial_registers,
-                exception_interface.as_ref(),
-                instruction_set,
+                core_type,
+                debug_info.as_deref(),
                 request.stack_frame_limit as usize,
             )?;
-
-            let static_variables = debug_info.create_static_scope_cache();
-
-            // Group consecutive frames sharing a register dump (an inlined
-            // chain from one `get_stackframe_info` call) and populate
-            // `local_variables` for each frame in the group.
-            let mut i = 0;
-            while i < stack_frames.len() {
-                let group_start = i;
-                let group_regs = stack_frames[i].registers.clone();
-                while i < stack_frames.len() && stack_frames[i].registers == group_regs {
-                    i += 1;
-                }
-                let step_pc: u64 = stack_frames[group_start].pc.try_into().unwrap_or(0);
-                let cfa = stack_frames[group_start].canonical_frame_address;
-                let mut chain = debug_info
-                    .get_stackframe_info(&mut core, step_pc, cfa, &group_regs)
-                    .ok()
-                    .unwrap_or_default();
-                // DIE order is outermost-first; wire order is innermost-first.
-                chain.reverse();
-                for (offset, frame) in stack_frames[group_start..i].iter_mut().enumerate() {
-                    if let Some(cf) = chain.get(offset) {
-                        frame.local_variables = cf.local_variables.clone();
-                        if frame.source_location.is_none() {
-                            frame.source_location = cf.source_location.clone();
-                        }
-                    }
-                }
-            }
-
             let rich_frames = stack_frames
                 .iter()
                 .map(|f| RichStackTraceFrame {
@@ -208,7 +173,7 @@ pub async fn take_rich_stack_trace(
                 })
                 .collect();
 
-            cores.push((idx as u32, stack_frames, static_variables, rich_frames));
+            cores.push((idx as u32, stack_frames, rich_frames));
         }
         Ok(cores)
     }))?;
@@ -219,8 +184,8 @@ pub async fn take_rich_stack_trace(
         .with_server_debug_state_mut(request.sessid, |state| {
             let wire_cores: Vec<RichStackTrace> = cores
                 .into_iter()
-                .map(|(core, frames, static_variables, rich_frames)| {
-                    state.store_core(core as usize, frames, Some(static_variables));
+                .map(|(core, frames, rich_frames)| {
+                    state.store_core(core as usize, frames);
                     RichStackTrace {
                         core,
                         frames: rich_frames,

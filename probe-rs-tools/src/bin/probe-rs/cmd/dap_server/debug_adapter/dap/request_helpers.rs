@@ -10,11 +10,11 @@ use capstone::{
 };
 use itertools::Itertools;
 use probe_rs::{Core, CoreInterface, CoreType, Error, InstructionSet, MemoryInterface, Xlen};
-use probe_rs_debug::{ColumnType, DebugInfo, SourceLocation};
+use probe_rs_debug::{ColumnType, DebugInfoSet, SourceLocation};
 
 pub(crate) fn disassemble_target_memory(
     core: &mut Core<'_>,
-    debug_info: Option<&DebugInfo>,
+    debug_info: Option<&DebugInfoSet>,
     instruction_offset: i64,
     byte_offset: i64,
     memory_reference: u64,
@@ -72,7 +72,7 @@ pub(crate) fn disassemble_target_memory(
         // length instructions are not necessarily word-aligned, i.e.
         // in the case of ARM Thumbv2, instructions are embedded into
         // a 16-bit halfword stream.
-        if let Some(di) = debug_info
+        if let Some(di) = debug_info.and_then(|set| set.at_address(start_from_address))
             && let Some(source_location) = di.get_source_location(start_from_address)
             && let Some(source_address) = source_location.address
         {
@@ -89,10 +89,11 @@ pub(crate) fn disassemble_target_memory(
     let mut disassembled_instructions: Vec<DisassembledInstruction> = vec![];
     let mut maybe_previous_source_location = None;
     let mut maybe_reference_instruction_index = None;
-    let convert_endianness = match debug_info {
-        Some(di) => di.endianness() == RunTimeEndian::Big,
-        None => endianness == probe_rs::Endian::Big,
-    };
+    let convert_endianness = debug_info
+        .and_then(|set| set.at_address(adjusted_memory_reference))
+        .map_or(endianness == probe_rs::Endian::Big, |info| {
+            info.endianness() == RunTimeEndian::Big
+        });
 
     let mut instruction_pointer = start_from_address;
     'instruction_loop: while instruction_pointer < read_until_address {
@@ -220,7 +221,7 @@ pub(crate) fn disassemble_target_memory(
                 let mut location = None;
                 let mut line = None;
                 let mut column = None;
-                if let Some(di) = debug_info
+                if let Some(di) = debug_info.and_then(|set| set.at_address(instruction.address()))
                     && let Some(current_source_location) =
                         di.get_source_location(instruction.address())
                 {

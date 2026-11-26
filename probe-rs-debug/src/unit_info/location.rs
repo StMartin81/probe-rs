@@ -458,8 +458,8 @@ fn convert_incomplete(
 
 #[cfg(test)]
 #[test]
-fn entry_value_uses_the_caller_image_and_reports_missing_call_site() {
-    use crate::{CallerFrameInfo, DebugRegister, DebugRegisters};
+fn entry_value_uses_the_physical_caller_and_reports_ambiguous_inline_value_unavailable() {
+    use crate::{CallerFrameInfo, DebugInfoSet, DebugRegister, DebugRegisters, StackFrame};
     use probe_rs::{
         Endian, architecture::arm::core::registers::cortex_m::CORTEX_M_CORE_REGISTERS,
         test::MockMemory,
@@ -567,6 +567,67 @@ fn entry_value_uses_the_caller_image_and_reports_missing_call_site() {
                 matches!(value, Err(DebugError::WarnAndContinue { .. })),
                 "{value:?}"
             );
+        }
+    }
+
+    let images = DebugInfoSet::single(caller);
+    let debug_info = images.at_address(0x1000).unwrap();
+    let frame = |pc, registers, is_inlined, cfa| StackFrame {
+        id: crate::ObjectRef::Invalid,
+        function_name: String::new(),
+        source_location: None,
+        registers,
+        pc: RegisterValue::U32(pc),
+        frame_base: None,
+        is_inlined,
+        local_variables: None,
+        canonical_frame_address: cfa,
+    };
+    // The displayed inline PC differs from the physical caller's PC used to find the call site.
+    for is_inlined in [false, true] {
+        let next = frame(0x2002, regs.clone(), !is_inlined, Some(0x3000));
+        let callee_regs = if is_inlined {
+            regs.clone()
+        } else {
+            DebugRegisters::default()
+        };
+        let callee = frame(0x1000, callee_regs, is_inlined, None);
+        let caller = images.caller_for_frame(&callee, Some(&next));
+        let frame_info = StackFrameInfo {
+            registers: &callee.registers,
+            frame_base: None,
+            canonical_frame_address: None,
+            caller: caller.as_ref(),
+        };
+        let expression = gimli::Expression(GimliReader::new(
+            Arc::from([
+                gimli::DW_OP_entry_value.0,
+                1,
+                gimli::DW_OP_reg0.0,
+                gimli::DW_OP_stack_value.0,
+            ]),
+            gimli::RunTimeEndian::Little,
+        ));
+        let result = debug_info.unit_infos[0]
+            .location_evaluator(debug_info, &mut memory, &frame_info)
+            .location_attribute(
+                AttributeValue::Exprloc(expression),
+                &VariableLocation::Unknown,
+                None,
+            )
+            .unwrap();
+        if is_inlined {
+            assert!(matches!(
+                result,
+                ExpressionResult::Location(VariableLocation::Unavailable)
+            ));
+        } else {
+            assert!(matches!(
+                result,
+                ExpressionResult::Location(VariableLocation::Composite(pieces))
+                    if matches!(pieces.as_slice(), [piece]
+                        if piece.source == PieceSource::Implicit(0x3000_u64.to_le_bytes().to_vec()))
+            ));
         }
     }
 }

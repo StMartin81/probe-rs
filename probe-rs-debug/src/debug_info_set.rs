@@ -5,7 +5,10 @@ use std::{
 
 use object::{Object, ObjectSection};
 
-use crate::{DebugError, DebugInfo, StackFrame, TypedPath, VerifiedBreakpoint};
+use crate::{
+    CallerFrameInfo, DebugError, DebugInfo, StackFrame, StackFrameInfo, TypedPath,
+    VerifiedBreakpoint,
+};
 
 /// Debug information for independently linked images on a single core.
 pub struct DebugInfoSet {
@@ -182,6 +185,29 @@ impl DebugInfoSet {
             .and_then(|r| r.value)
             .unwrap_or(frame.pc);
         self.at_address(pc.try_into().ok()?)
+    }
+
+    /// Get the physical caller's state from the next frame in unwind order.
+    /// An inline callee shares its registers with its enclosing frame, so its entry state is unknown.
+    pub fn caller_for_frame<'a>(
+        &'a self,
+        frame: &StackFrame,
+        next_frame: Option<&'a StackFrame>,
+    ) -> Option<CallerFrameInfo<'a>> {
+        if frame.is_inlined {
+            return None;
+        }
+        // The next frame may display an inline function, but has the physical caller's registers.
+        let caller = next_frame?;
+        Some(CallerFrameInfo {
+            debug_info: self.for_frame(caller)?,
+            frame: StackFrameInfo {
+                registers: &caller.registers,
+                frame_base: caller.frame_base,
+                canonical_frame_address: caller.canonical_frame_address,
+                caller: None,
+            },
+        })
     }
 
     /// Resolve at most one location per image, in configured order.

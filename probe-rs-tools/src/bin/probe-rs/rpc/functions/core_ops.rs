@@ -98,8 +98,9 @@ pub async fn core_step(
     let mut core = lift(session.core(request.core as usize))?;
 
     let stepping_mode = convert::from_wire_stepping_mode(request.mode);
-    let debug_info_ref = debug_info.as_deref();
-    match stepping_mode.step(&mut core, debug_info_ref) {
+    match stepping_mode.step_with(&mut core, |pc| {
+        debug_info.as_ref().and_then(|set| set.at_address(pc))
+    }) {
         Ok((status, pc)) => Ok(StepResponse {
             status: convert::to_wire_core_status(status),
             program_counter: pc,

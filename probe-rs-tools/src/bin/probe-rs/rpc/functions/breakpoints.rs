@@ -37,13 +37,16 @@ pub async fn resolve_source_breakpoints(
         .locations
         .into_iter()
         .map(|location| {
-            match debug_info.get_breakpoint_location(
+            match debug_info.breakpoints(
                 TypedPath::derive(location.path.as_bytes()),
                 location.line,
                 location.column,
             ) {
-                Ok(breakpoint) => BreakpointResolution {
-                    breakpoint: Some(convert::to_wire_verified_breakpoint(breakpoint)),
+                Ok(breakpoints) => BreakpointResolution {
+                    breakpoint: breakpoints
+                        .into_iter()
+                        .next()
+                        .map(convert::to_wire_verified_breakpoint),
                     error: None,
                 },
                 Err(error) => BreakpointResolution {
@@ -73,7 +76,8 @@ pub async fn resolve_source_locations(
         .into_iter()
         .map(|address| {
             debug_info
-                .get_source_location(address)
+                .at_address(address)
+                .and_then(|info| info.get_source_location(address))
                 .as_ref()
                 .map(convert::to_wire_source_location)
         })

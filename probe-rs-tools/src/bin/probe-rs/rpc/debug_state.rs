@@ -2,17 +2,17 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use probe_rs_debug::{DebugInfo, StackFrame, VariableCache};
+use probe_rs_debug::{DebugInfoSet, ObjectRef, StackFrame, VariableCache};
 
 /// Per-session server-owned debug state. The RPC server builds and owns the
-/// `VariableCache` trees (locals + statics) and the cached [`DebugInfo`], so
+/// `VariableCache` trees (locals + statics) and the cached [`DebugInfoSet`], so
 /// that variable expansion and value reads happen next to the target.
 #[derive(Default)]
 pub struct ServerDebugState {
     /// Cached DWARF for the session, or `None` when the session was attached
     /// without a program binary. Callers that need DWARF must degrade
     /// gracefully; SVD and semihosting state do not depend on it.
-    pub debug_info: Option<Arc<DebugInfo>>,
+    pub debug_info: Option<Arc<DebugInfoSet>>,
     pub per_core: HashMap<usize, CoreDebugState>,
     /// Per-core semihosting file state, owned server-side so that semihosting
     /// file I/O happens next to the target. Decoupled from [`Self::per_core`]
@@ -23,7 +23,7 @@ pub struct ServerDebugState {
 #[derive(Default)]
 pub struct CoreDebugState {
     pub stack_frames: Vec<StackFrame>,
-    pub static_variables: Option<VariableCache>,
+    pub static_variables: HashMap<ObjectRef, VariableCache>,
     /// Server-side CMSIS-SVD peripheral variable cache for this core.
     /// Populated by the `load_svd` endpoint and queried by the
     /// `scopes`/`variables` endpoints. `None` when no SVD file was
@@ -50,19 +50,14 @@ impl ServerDebugState {
     ///
     /// SVD variables and semihosting handles are independent of the program
     /// binary, so they intentionally survive a debug-info reload.
-    pub fn replace_debug_info(&mut self, debug_info: DebugInfo) {
+    pub fn replace_debug_info(&mut self, debug_info: DebugInfoSet) {
         self.debug_info = Some(Arc::new(debug_info));
         for core_state in self.per_core.values_mut() {
             core_state.clear_dwarf_derived_state();
         }
     }
 
-    pub fn store_core(
-        &mut self,
-        core_index: usize,
-        stack_frames: Vec<StackFrame>,
-        static_variables: Option<VariableCache>,
-    ) {
+    pub fn store_core(&mut self, core_index: usize, stack_frames: Vec<StackFrame>) {
         // Preserve the SVD cache across stack-frame refreshes: `store_core`
         // is invoked on every halt, but the SVD cache is built once per
         // session (by `load_svd`) and must survive the refresh.
@@ -74,7 +69,7 @@ impl ServerDebugState {
             core_index,
             CoreDebugState {
                 stack_frames,
-                static_variables,
+                static_variables: HashMap::new(),
                 svd_variables,
             },
         );
@@ -110,7 +105,7 @@ impl ServerDebugState {
 impl CoreDebugState {
     fn clear_dwarf_derived_state(&mut self) {
         self.stack_frames.clear();
-        self.static_variables = None;
+        self.static_variables.clear();
     }
 }
 
@@ -118,7 +113,7 @@ impl CoreDebugState {
 mod tests {
     use super::*;
     use probe_rs::RegisterValue;
-    use probe_rs_debug::{ObjectRef, registers::DebugRegisters};
+    use probe_rs_debug::{DebugInfo, registers::DebugRegisters};
     use std::path::PathBuf;
 
     fn test_debug_info() -> DebugInfo {
@@ -129,7 +124,7 @@ mod tests {
 
     fn state_with_debug_info() -> ServerDebugState {
         let mut state = ServerDebugState::default();
-        state.replace_debug_info(test_debug_info());
+        state.replace_debug_info(DebugInfoSet::single(test_debug_info()));
         state
     }
 
@@ -155,13 +150,16 @@ mod tests {
             0,
             CoreDebugState {
                 stack_frames: vec![stack_frame()],
-                static_variables: Some(VariableCache::new_static_cache()),
+                static_variables: HashMap::from([(
+                    ObjectRef::from(1),
+                    VariableCache::new_static_cache(),
+                )]),
                 ..Default::default()
             },
         );
         state.semihosting_state(0);
 
-        state.replace_debug_info(test_debug_info());
+        state.replace_debug_info(DebugInfoSet::single(test_debug_info()));
 
         assert!(!Arc::ptr_eq(
             &old_debug_info,
@@ -169,7 +167,7 @@ mod tests {
         ));
         let core_state = state.per_core.get(&0).unwrap();
         assert!(core_state.stack_frames.is_empty());
-        assert!(core_state.static_variables.is_none());
+        assert!(core_state.static_variables.is_empty());
         assert!(state.semihosting.contains_key(&0));
     }
 
@@ -180,7 +178,10 @@ mod tests {
             0,
             CoreDebugState {
                 stack_frames: vec![stack_frame()],
-                static_variables: Some(VariableCache::new_static_cache()),
+                static_variables: HashMap::from([(
+                    ObjectRef::from(1),
+                    VariableCache::new_static_cache(),
+                )]),
                 ..Default::default()
             },
         );
@@ -189,7 +190,7 @@ mod tests {
 
         let core_state = state.per_core.get(&0).unwrap();
         assert!(core_state.stack_frames.is_empty());
-        assert!(core_state.static_variables.is_none());
+        assert!(core_state.static_variables.is_empty());
     }
 
     #[test]

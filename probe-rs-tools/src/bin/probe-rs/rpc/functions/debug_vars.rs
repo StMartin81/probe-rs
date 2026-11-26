@@ -1,7 +1,6 @@
 use postcard_rpc::header::VarHeader;
 use probe_rs_debug::{
-    CallerFrameInfo, DebugInfo, DebugRegisters, ObjectRef, StackFrameInfo, Variable, VariableCache,
-    VariableLocation, VariableName,
+    DebugInfo, ObjectRef, StackFrameInfo, Variable, VariableCache, VariableLocation, VariableName,
 };
 use probe_rs_rpc::debug_vars::{
     ClearCoreDebugStateRequest, EvaluateRequest, EvaluateResponse, LoadSvdRequest, LoadSvdResponse,
@@ -53,6 +52,7 @@ pub async fn scopes(
     let state = guard
         .get_mut(&request.sessid)
         .ok_or("No debug state for session")?;
+    let debug_info = state.debug_info.clone();
     let core_state = state
         .per_core
         .get_mut(&(request.core as usize))
@@ -60,7 +60,13 @@ pub async fn scopes(
     let frame_ref = ObjectRef::from(request.frame_id as i64);
     let mut scopes: Vec<WireScope> = Vec::new();
 
-    if let Some(static_cache) = &core_state.static_variables {
+    if let Some(frame) = core_state.stack_frames.iter().find(|f| f.id == frame_ref)
+        && let Some(info) = debug_info.as_ref().and_then(|set| set.for_frame(frame))
+    {
+        let static_cache = core_state
+            .static_variables
+            .entry(frame_ref)
+            .or_insert_with(|| info.create_static_scope_cache());
         scopes.push(WireScope {
             name: "Static".to_string(),
             presentation_hint: Some("statics".to_string()),
@@ -125,13 +131,6 @@ pub async fn variables(
 ) -> VariablesResponse {
     let states = ctx.debug_states();
     let mut guard = states.lock().await;
-    let debug_info = guard
-        .get(&request.sessid)
-        .and_then(|s| s.debug_info.clone());
-    let Some(debug_info) = debug_info else {
-        Err("No debug state for session")?
-    };
-
     // Take the session/core AFTER locking debug_states: `probe_rs::Core` is
     // `!Send`, so it must not be held across the `debug_states().lock().await`
     // (the spawned server future must remain `Send`).
@@ -141,6 +140,7 @@ pub async fn variables(
     let Some(state) = guard.get_mut(&request.sessid) else {
         Err("No debug state for session")?
     };
+    let debug_info = state.debug_info.clone();
     let Some(core_state) = state.per_core.get_mut(&(request.core as usize)) else {
         Err("No debug state for core")?
     };
@@ -193,88 +193,74 @@ pub async fn variables(
         return Ok(dap_variables);
     }
 
-    let mut parent_variable: Option<Variable> = None;
-    let mut variable_cache: Option<&mut VariableCache> = None;
-    let mut frame_info: Option<StackFrameInfo<'_>> = None;
-    let cloned_registers = core_state.stack_frames.first().map(|f| f.registers.clone());
-    if let Some(search_cache) = core_state.static_variables.as_mut()
-        && let Some(search_variable) = search_cache.get_variable_by_key(variable_ref)
-    {
-        parent_variable = Some(search_variable);
-        variable_cache = Some(search_cache);
-        if let Some(regs) = &cloned_registers {
-            let top_frame = core_state.stack_frames.first().unwrap();
-            frame_info = Some(StackFrameInfo {
-                registers: regs,
-                frame_base: top_frame.frame_base,
-                canonical_frame_address: top_frame.canonical_frame_address,
-                caller: None,
-            });
-        }
-    }
-
-    let mut caller_registers: Option<DebugRegisters> = None;
-    let mut caller_frame_base = None;
-    let mut caller_cfa = None;
-    let mut found_frame = None;
-    if parent_variable.is_none() {
-        for i in 0..core_state.stack_frames.len() {
-            let has_variable = core_state.stack_frames[i]
-                .local_variables
-                .as_ref()
-                .is_some_and(|cache| cache.get_variable_by_key(variable_ref).is_some());
-            if !has_variable {
-                continue;
-            }
-            if let Some(caller_frame) = core_state.stack_frames.get(i + 1) {
-                caller_registers = Some(caller_frame.registers.clone());
-                caller_frame_base = caller_frame.frame_base;
-                caller_cfa = caller_frame.canonical_frame_address;
-            }
-            found_frame = Some(i);
-            break;
-        }
-    }
-
-    let caller = caller_registers.as_ref().map(|registers| CallerFrameInfo {
-        debug_info: &debug_info,
-        frame: StackFrameInfo {
-            registers,
-            frame_base: caller_frame_base,
-            canonical_frame_address: caller_cfa,
-            caller: None,
-        },
-    });
-
-    if let Some(i) = found_frame {
-        let frame = &mut core_state.stack_frames[i];
-        if let Some(search_cache) = frame.local_variables.as_mut()
-            && let Some(search_variable) = search_cache.get_variable_by_key(variable_ref)
+    let (variable_cache, mut parent, frame_debug_info, frame_info, caller) =
+        if let Some((frame_id, cache, parent)) =
+            core_state
+                .static_variables
+                .iter_mut()
+                .find_map(|(id, cache)| {
+                    let variable = cache.get_variable_by_key(variable_ref)?;
+                    Some((*id, cache, variable))
+                })
         {
-            parent_variable = Some(search_variable);
-            variable_cache = Some(search_cache);
-            frame_info = Some(StackFrameInfo {
+            let frame = core_state
+                .stack_frames
+                .iter()
+                .find(|frame| frame.id == frame_id);
+            let info = frame.and_then(|frame| debug_info.as_ref()?.for_frame(frame));
+            let frame_info = frame.map(|frame| StackFrameInfo {
                 registers: &frame.registers,
                 frame_base: frame.frame_base,
                 canonical_frame_address: frame.canonical_frame_address,
-                caller: caller.as_ref(),
+                caller: None,
             });
-        }
-    }
+            (cache, parent, info, frame_info, None)
+        } else {
+            let Some((index, parent)) =
+                core_state
+                    .stack_frames
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, frame)| {
+                        let parent = frame
+                            .local_variables
+                            .as_ref()?
+                            .get_variable_by_key(variable_ref)?;
+                        Some((index, parent))
+                    })
+            else {
+                Err(format!(
+                    "No variable information found for {}!",
+                    request.variables_reference
+                ))?
+            };
+            let (frame, older_frames) = core_state.stack_frames[index..].split_first_mut().unwrap();
+            let info = debug_info.as_ref().and_then(|set| set.for_frame(frame));
+            let caller = debug_info
+                .as_ref()
+                .and_then(|set| set.caller_for_frame(frame, older_frames.first()));
+            let frame_info = StackFrameInfo {
+                registers: &frame.registers,
+                frame_base: frame.frame_base,
+                canonical_frame_address: frame.canonical_frame_address,
+                caller: None,
+            };
+            let cache = frame.local_variables.as_mut().unwrap();
+            (cache, parent, info, Some(frame_info), caller)
+        };
 
-    let Some(variable_cache) = variable_cache else {
-        Err(format!(
-            "No variable information found for {}!",
-            request.variables_reference
-        ))?
-    };
-
-    if let Some(parent) = parent_variable.as_mut()
-        && parent.variable_node_type.is_deferred()
-        && !variable_cache.has_children(parent)
-        && let Some(frame_info) = frame_info
+    if parent.variable_node_type.is_deferred()
+        && !variable_cache.has_children(&parent)
+        && let Some(mut frame_info) = frame_info
+        && let Some(debug_info) = frame_debug_info
     {
-        lift(debug_info.cache_deferred_variables(variable_cache, &mut core, parent, &frame_info))?;
+        frame_info.caller = caller.as_ref();
+        lift(debug_info.cache_deferred_variables(
+            variable_cache,
+            &mut core,
+            &mut parent,
+            &frame_info,
+        ))?;
     }
 
     Ok(variable_cache
@@ -383,9 +369,11 @@ pub async fn set_variable(
         }
     }
     if cache_variable.is_none()
-        && let Some(search_cache) = core_state.static_variables.as_mut()
-        && let Some(search_variable) =
-            search_cache.get_variable_by_name_and_parent(&variable_name, parent_key)
+        && let Some((search_cache, search_variable)) =
+            core_state.static_variables.values_mut().find_map(|cache| {
+                let variable = cache.get_variable_by_name_and_parent(&variable_name, parent_key)?;
+                Some((cache, variable))
+            })
     {
         cache_variable = Some(search_variable);
         variable_cache = Some(search_cache);
@@ -454,19 +442,13 @@ pub async fn evaluate(
 ) -> EvaluateResponse {
     let states = ctx.debug_states();
     let mut guard = states.lock().await;
-    let debug_info = guard
-        .get(&request.sessid)
-        .and_then(|s| s.debug_info.clone());
-    let Some(debug_info) = debug_info else {
-        Err("No debug state for session")?
-    };
-
     let mut session = ctx.session(request.sessid).await;
     let mut core = lift(session.core(request.core as usize))?;
 
     let Some(state) = guard.get_mut(&request.sessid) else {
         Err("No debug state for session")?
     };
+    let debug_info = state.debug_info.clone();
     let Some(core_state) = state.per_core.get_mut(&(request.core as usize)) else {
         Err("No debug state for core")?
     };
@@ -514,71 +496,48 @@ pub async fn evaluate(
         });
     }
 
-    let frame_base = core_state.stack_frames[frame_index].frame_base;
-    let cfa = core_state.stack_frames[frame_index].canonical_frame_address;
-    let frame_regs = core_state.stack_frames[frame_index].registers.clone();
-    let caller_registers = core_state
-        .stack_frames
-        .get(frame_index + 1)
-        .map(|frame| frame.registers.clone());
-    let caller_frame_base = core_state
-        .stack_frames
-        .get(frame_index + 1)
-        .and_then(|frame| frame.frame_base);
-    let caller_cfa = core_state
-        .stack_frames
-        .get(frame_index + 1)
-        .and_then(|frame| frame.canonical_frame_address);
-    let caller = caller_registers.as_ref().map(|registers| CallerFrameInfo {
-        debug_info: &debug_info,
-        frame: StackFrameInfo {
-            registers,
-            frame_base: caller_frame_base,
-            canonical_frame_address: caller_cfa,
-            caller: None,
-        },
-    });
-
-    if let Some(cache) = core_state.stack_frames[frame_index]
-        .local_variables
-        .as_mut()
+    let Some(images) = debug_info.as_ref() else {
+        return Ok(invalid());
+    };
+    let (frame, older_frames) = core_state.stack_frames[frame_index..]
+        .split_first_mut()
+        .unwrap();
+    let Some(debug_info) = images.for_frame(frame) else {
+        return Ok(invalid());
+    };
+    let caller = images.caller_for_frame(frame, older_frames.first());
+    let frame_info = StackFrameInfo {
+        registers: &frame.registers,
+        frame_base: frame.frame_base,
+        canonical_frame_address: frame.canonical_frame_address,
+        caller: caller.as_ref(),
+    };
+    if let Some(cache) = frame.local_variables.as_mut()
         && let Some(resp) = resolve_expression(
-            &debug_info,
+            debug_info,
             &mut core,
             cache,
             &request.expression,
-            &StackFrameInfo {
-                registers: &frame_regs,
-                frame_base,
-                canonical_frame_address: cfa,
-                caller: caller.as_ref(),
-            },
+            &frame_info,
         )
     {
         return Ok(resp);
     }
 
-    if let Some(cache) = core_state.static_variables.as_mut()
-        && let Some(resp) = {
-            let (top_base, top_cfa, top_regs) = core_state
-                .stack_frames
-                .first()
-                .map(|f| (f.frame_base, f.canonical_frame_address, f.registers.clone()))
-                .unwrap_or((None, None, DebugRegisters::default()));
-            resolve_expression(
-                &debug_info,
-                &mut core,
-                cache,
-                &request.expression,
-                &StackFrameInfo {
-                    registers: &top_regs,
-                    frame_base: top_base,
-                    canonical_frame_address: top_cfa,
-                    caller: None,
-                },
-            )
-        }
-    {
+    let cache = core_state
+        .static_variables
+        .entry(frame_ref)
+        .or_insert_with(|| debug_info.create_static_scope_cache());
+    if let Some(resp) = resolve_expression(
+        debug_info,
+        &mut core,
+        cache,
+        &request.expression,
+        &StackFrameInfo {
+            caller: None,
+            ..frame_info
+        },
+    ) {
         return Ok(resp);
     }
 
