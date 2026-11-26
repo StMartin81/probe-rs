@@ -54,6 +54,26 @@ impl DebugInfo {
         instruction_set: Option<InstructionSet>,
         max_stack_frame_count: usize,
     ) -> Result<Vec<StackFrame>, Error> {
+        self.unwind_with(
+            core,
+            initial_registers,
+            exception_handler,
+            instruction_set,
+            max_stack_frame_count,
+            |_| self,
+        )
+    }
+
+    /// Unwind using the debug information selected for each physical frame's PC.
+    pub fn unwind_with<'a>(
+        &'a self,
+        core: &mut impl MemoryInterface,
+        initial_registers: DebugRegisters,
+        exception_handler: &dyn ExceptionInterface,
+        instruction_set: Option<InstructionSet>,
+        max_stack_frame_count: usize,
+        debug_info_at: impl Fn(u64) -> &'a DebugInfo,
+    ) -> Result<Vec<StackFrame>, Error> {
         let mut unwinder = Unwinder {
             debug_info: self,
             memory: core,
@@ -90,6 +110,7 @@ impl DebugInfo {
                 break;
             }
 
+            unwinder.debug_info = debug_info_at(frame_pc);
             let flow =
                 unwinder.unwind_frame(&mut unwind_context, frame_pc_register_value, frame_pc);
             if flow.is_break() {

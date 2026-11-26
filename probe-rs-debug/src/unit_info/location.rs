@@ -355,12 +355,25 @@ impl LocationEvaluator<'_, '_> {
         };
 
         let call_site = caller
+            .frame
             .program_counter()
-            .and_then(|pc| self.debug_info.call_site_value(pc, &inner));
-        let (unit, expression) = call_site.unwrap_or((self.unit, inner));
+            .and_then(|pc| caller.debug_info.call_site_value(pc, &inner));
+        if let Some((unit, expression)) = call_site {
+            return unit
+                .location_evaluator(caller.debug_info, self.memory, &caller.frame)
+                .expression_to_value(expression, entry_value_depth + 1);
+        }
 
-        unit.location_evaluator(self.debug_info, self.memory, caller)
-            .expression_to_value(expression, entry_value_depth + 1)
+        if !std::ptr::eq(self.debug_info, caller.debug_info) {
+            return Err(DebugError::WarnAndContinue {
+                message:
+                    "DW_OP_entry_value has no matching call-site information in the caller image."
+                        .to_string(),
+            });
+        }
+        self.unit
+            .location_evaluator(self.debug_info, self.memory, &caller.frame)
+            .expression_to_value(inner, entry_value_depth + 1)
     }
 
     fn pieces_to_value(
@@ -440,6 +453,121 @@ fn convert_incomplete(
             Ok(ExpressionResult::Location(VariableLocation::Unavailable))
         }
         other => other,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn entry_value_uses_the_caller_image_and_reports_missing_call_site() {
+    use crate::{CallerFrameInfo, DebugRegister, DebugRegisters};
+    use probe_rs::{
+        Endian, architecture::arm::core::registers::cortex_m::CORTEX_M_CORE_REGISTERS,
+        test::MockMemory,
+    };
+    use std::sync::Arc;
+
+    fn image(value_op: u8) -> DebugInfo {
+        let abbrev = [
+            1, 0x11, 1, 0, 0, // compile_unit
+            2, 0x48, 1, 0x7d, 0x01, 0, 0, // call_site with call_return_pc
+            3, 0x49, 0, 0x02, 0x18, 0x7e, 0x18, 0,
+            0, // parameter with location and call_value
+            0,
+        ];
+        let info = [
+            19,
+            0,
+            0,
+            0,
+            4,
+            0,
+            0,
+            0,
+            0,
+            0,
+            4, // DWARF 4 header
+            1,
+            2,
+            0,
+            0x20,
+            0,
+            0, // CU and call site at 0x2000
+            3,
+            1,
+            gimli::DW_OP_reg0.0,
+            1,
+            value_op,
+            0,
+            0,
+        ];
+        let mut debug = DebugInfo::empty(Endian::Little);
+        debug.dwarf = gimli::Dwarf::load(|section| {
+            let bytes: &[u8] = match section {
+                gimli::SectionId::DebugInfo => &info,
+                gimli::SectionId::DebugAbbrev => &abbrev,
+                _ => &[],
+            };
+            Ok::<_, gimli::Error>(GimliReader::new(
+                Arc::from(bytes),
+                gimli::RunTimeEndian::Little,
+            ))
+        })
+        .unwrap();
+        let header = debug.dwarf.units().next().unwrap().unwrap();
+        debug.unit_infos.push(UnitInfo::new(
+            debug.dwarf.unit(header).unwrap(),
+            &debug.dwarf,
+        ));
+        debug
+    }
+
+    let callee = image(gimli::DW_OP_lit1.0);
+    let caller = image(gimli::DW_OP_call_frame_cfa.0);
+    let missing = DebugInfo::empty(Endian::Little);
+    let regs = DebugRegisters(vec![DebugRegister {
+        core_register: CORTEX_M_CORE_REGISTERS.core_register(15),
+        dwarf_id: Some(15),
+        value: Some(RegisterValue::U32(0x2000)),
+    }]);
+    let mut memory = MockMemory::new();
+    for (image, expected) in [
+        (Some(&caller), Some(0x3000)),
+        (Some(&missing), None),
+        (None, None),
+    ] {
+        let caller = image.map(|debug_info| CallerFrameInfo {
+            debug_info,
+            frame: StackFrameInfo {
+                registers: &regs,
+                frame_base: None,
+                canonical_frame_address: Some(0x3000),
+                caller: None,
+            },
+        });
+        let frame = StackFrameInfo {
+            registers: &regs,
+            frame_base: None,
+            canonical_frame_address: None,
+            caller: caller.as_ref(),
+        };
+        let expression = gimli::Expression(GimliReader::new(
+            Arc::from([gimli::DW_OP_reg0.0]),
+            gimli::RunTimeEndian::Little,
+        ));
+        let value = callee.unit_infos[0]
+            .location_evaluator(&callee, &mut memory, &frame)
+            .resolve_entry_value(expression, 0);
+        if let Some(expected) = expected {
+            assert!(
+                matches!(value, Ok(gimli::Value::Generic(value)) if value == expected),
+                "{value:?}"
+            );
+        } else {
+            assert!(
+                matches!(value, Err(DebugError::WarnAndContinue { .. })),
+                "{value:?}"
+            );
+        }
     }
 }
 

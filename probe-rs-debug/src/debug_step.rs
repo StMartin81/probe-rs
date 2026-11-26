@@ -41,6 +41,15 @@ impl SteppingMode {
         core: &mut impl CoreInterface,
         debug_info: Option<&DebugInfo>,
     ) -> Result<(CoreStatus, u64), DebugError> {
+        self.step_with(core, |_| debug_info)
+    }
+
+    /// Step using the debug information for the current or destination PC.
+    pub fn step_with<'a>(
+        &self,
+        core: &mut impl CoreInterface,
+        debug_info_at: impl Fn(u64) -> Option<&'a DebugInfo>,
+    ) -> Result<(CoreStatus, u64), DebugError> {
         let mut core_status = core.status()?;
         let mut program_counter = match core_status {
             CoreStatus::Halted(_) => core
@@ -67,23 +76,28 @@ impl SteppingMode {
                     return Ok((core_status, program_counter));
                 }
                 SteppingMode::BreakPoint => {
-                    let Some(debug_info) = debug_info else {
+                    if debug_info_at(program_counter).is_none() {
                         return Err(DebugError::Other(
                             "Cannot compute halt location without debug information".to_string(),
                         ));
-                    };
-                    self.get_halt_location(core, debug_info, program_counter, None)
+                    }
+                    self.get_halt_location(core, &debug_info_at, program_counter, None)
                 }
                 SteppingMode::IntoStatement
                 | SteppingMode::OverStatement
                 | SteppingMode::OutOfStatement => {
-                    let Some(debug_info) = debug_info else {
+                    if debug_info_at(program_counter).is_none() {
                         return Err(DebugError::Other(
                             "Cannot use statement stepping without debug information".to_string(),
                         ));
-                    };
+                    }
                     // The more complex cases, where specific handling is required.
-                    self.get_halt_location(core, debug_info, program_counter, Some(return_address))
+                    self.get_halt_location(
+                        core,
+                        &debug_info_at,
+                        program_counter,
+                        Some(return_address),
+                    )
                 }
             };
             match post_step_target {
@@ -122,7 +136,7 @@ impl SteppingMode {
 
         (core_status, program_counter) = match target_address {
             Some(target_address) => {
-                if let Some(debug_info) = debug_info {
+                if let Some(debug_info) = debug_info_at(program_counter) {
                     tracing::debug!(
                         "Preparing to step ({:20?}): \n\tfrom: {:?} @ {:#010X} \n\t  to: {:?} @ {:#010X}",
                         self,
@@ -134,8 +148,8 @@ impl SteppingMode {
                                 source_location.column
                             )),
                         origin_program_counter,
-                        debug_info
-                            .get_source_location(target_address)
+                        debug_info_at(target_address)
+                            .and_then(|info| info.get_source_location(target_address))
                             .map(|source_location| (
                                 source_location.path,
                                 source_location.line,
@@ -181,13 +195,18 @@ impl SteppingMode {
     /// NOTE about errors returned: Sometimes the target program_counter is at a location where the debug_info program row data does not contain valid statements
     /// for halt points, and we will return a `DebugError::NoValidHaltLocation`. In this case, we recommend the consumer of this API step the core to the next instruction
     /// and try again, with a reasonable retry limit. All other error kinds are should be treated as non recoverable errors.
-    pub(crate) fn get_halt_location(
+    pub(crate) fn get_halt_location<'a>(
         &self,
         core: &mut impl CoreInterface,
-        debug_info: &DebugInfo,
+        debug_info_at: &impl Fn(u64) -> Option<&'a DebugInfo>,
         program_counter: u64,
         return_address: Option<u64>,
     ) -> Result<VerifiedBreakpoint, DebugError> {
+        let Some(debug_info) = debug_info_at(program_counter) else {
+            return Err(DebugError::Other(format!(
+                "No debug information for {program_counter:#x}"
+            )));
+        };
         let program_unit = debug_info.compile_unit_info(program_counter)?;
         match self {
             SteppingMode::BreakPoint => {
@@ -212,7 +231,7 @@ impl SteppingMode {
                     // If we cannot find a valid breakpoint in the current sequence, we will step out of the current sequence.
                     SteppingMode::OutOfStatement.get_halt_location(
                         core,
-                        debug_info,
+                        debug_info_at,
                         program_counter,
                         return_address,
                     )
@@ -266,7 +285,12 @@ impl SteppingMode {
                     tracing::debug!("Stepping into next statement at address: {:#010x}.", new_pc);
                 }
 
-                return SteppingMode::BreakPoint.get_halt_location(core, debug_info, new_pc, None);
+                return SteppingMode::BreakPoint.get_halt_location(
+                    core,
+                    debug_info_at,
+                    new_pc,
+                    None,
+                );
             }
             SteppingMode::OutOfStatement => {
                 if let Ok(function_dies) =
@@ -303,7 +327,7 @@ impl SteppingMode {
                                 )?;
                                 return SteppingMode::BreakPoint.get_halt_location(
                                     core,
-                                    debug_info,
+                                    debug_info_at,
                                     next_instruction_address,
                                     None,
                                 );
@@ -315,7 +339,7 @@ impl SteppingMode {
                                 // Step_out_address for non-inlined functions is the first available breakpoint address after the return address.
                                 return SteppingMode::BreakPoint.get_halt_location(
                                     core,
-                                    debug_info,
+                                    debug_info_at,
                                     return_address,
                                     None,
                                 );

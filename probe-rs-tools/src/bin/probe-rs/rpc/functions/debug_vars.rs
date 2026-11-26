@@ -1,6 +1,6 @@
 use postcard_rpc::header::VarHeader;
 use probe_rs_debug::{
-    DebugInfo, DebugRegisters, ObjectRef, StackFrameInfo, Variable, VariableCache,
+    CallerFrameInfo, DebugInfo, DebugRegisters, ObjectRef, StackFrameInfo, Variable, VariableCache,
     VariableLocation, VariableName,
 };
 use probe_rs_rpc::debug_vars::{
@@ -236,11 +236,14 @@ pub async fn variables(
         }
     }
 
-    let caller = caller_registers.as_ref().map(|registers| StackFrameInfo {
-        registers,
-        frame_base: caller_frame_base,
-        canonical_frame_address: caller_cfa,
-        caller: None,
+    let caller = caller_registers.as_ref().map(|registers| CallerFrameInfo {
+        debug_info: &debug_info,
+        frame: StackFrameInfo {
+            registers,
+            frame_base: caller_frame_base,
+            canonical_frame_address: caller_cfa,
+            caller: None,
+        },
     });
 
     if let Some(i) = found_frame {
@@ -526,11 +529,14 @@ pub async fn evaluate(
         .stack_frames
         .get(frame_index + 1)
         .and_then(|frame| frame.canonical_frame_address);
-    let caller = caller_registers.as_ref().map(|registers| StackFrameInfo {
-        registers,
-        frame_base: caller_frame_base,
-        canonical_frame_address: caller_cfa,
-        caller: None,
+    let caller = caller_registers.as_ref().map(|registers| CallerFrameInfo {
+        debug_info: &debug_info,
+        frame: StackFrameInfo {
+            registers,
+            frame_base: caller_frame_base,
+            canonical_frame_address: caller_cfa,
+            caller: None,
+        },
     });
 
     if let Some(cache) = core_state.stack_frames[frame_index]

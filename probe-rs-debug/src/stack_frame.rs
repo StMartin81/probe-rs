@@ -20,7 +20,13 @@ pub struct StackFrameInfo<'a> {
     pub canonical_frame_address: Option<u64>,
 
     /// The calling frame, used to evaluate `DW_OP_entry_value`.
-    pub caller: Option<&'a StackFrameInfo<'a>>,
+    pub caller: Option<&'a CallerFrameInfo<'a>>,
+}
+
+/// Register state and owning DWARF image for a caller frame.
+pub struct CallerFrameInfo<'a> {
+    pub frame: StackFrameInfo<'a>,
+    pub debug_info: &'a DebugInfo,
 }
 
 impl<'a> StackFrameInfo<'a> {

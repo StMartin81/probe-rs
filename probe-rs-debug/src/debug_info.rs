@@ -52,8 +52,11 @@ impl DebugInfo {
     /// Read debug info directly from an ELF file.
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<DebugInfo, DebugError> {
         let data = std::fs::read(path.as_ref())?;
+        Self::from_file_data(path, &data)
+    }
 
-        let mut this = DebugInfo::from_raw(&data)?;
+    pub(crate) fn from_file_data(path: impl AsRef<Path>, data: &[u8]) -> Result<Self, DebugError> {
+        let mut this = DebugInfo::from_raw(data)?;
         this.addr2line = addr2line::Loader::new(path)
             .ok()
             .map(Box::new)
@@ -1294,7 +1297,13 @@ mod test {
                         registers: &frame.registers,
                         frame_base: frame.frame_base,
                         canonical_frame_address: frame.canonical_frame_address,
-                        caller: caller.as_ref(),
+                        caller: caller
+                            .as_ref()
+                            .map(|frame| crate::CallerFrameInfo {
+                                frame: *frame,
+                                debug_info: &debug_info,
+                            })
+                            .as_ref(),
                     },
                 );
             }

@@ -5,6 +5,7 @@
 
 /// Debug information which is parsed from DWARF debugging information.
 pub mod debug_info;
+mod debug_info_set;
 /// Stepping through a program during debug, at various granularities.
 pub mod debug_step;
 /// References to the DIE (debug information entry) of functions.
@@ -28,12 +29,13 @@ pub(crate) mod exception_handling;
 
 pub use self::{
     debug_info::*,
+    debug_info_set::DebugInfoSet,
     debug_step::SteppingMode,
     exception_handling::exception_handler_for_core,
     registers::*,
     source_instructions::SourceLocation,
     source_instructions::VerifiedBreakpoint,
-    stack_frame::{StackFrame, StackFrameInfo},
+    stack_frame::{CallerFrameInfo, StackFrame, StackFrameInfo},
     variable::*,
     variable_cache::VariableCache,
 };
