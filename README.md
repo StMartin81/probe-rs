@@ -79,6 +79,17 @@ flashing it. In `remoteServerMode`, provide one base64-encoded upload in
 
 ## Usage Examples
 
+### Debugging multiple ELFs from the command line
+
+Repeat `--symbol-file` to load debug symbols for additional linked ELFs:
+
+```sh
+probe-rs debug application.elf --symbol-file bootloader.elf --symbol-file recovery.elf
+```
+
+The images must have non-overlapping linked code ranges. With `--launch`, only
+`application.elf` is flashed. Supplemental ELFs do not affect RTT or `defmt`.
+
 ### Using a Linux host as an SWD probe
 
 On Linux, probe-rs can drive SWD directly from the host through the

@@ -171,6 +171,10 @@ pub struct Cmd {
     #[clap(value_parser)]
     pub binary: Option<PathBuf>,
 
+    /// Load debug symbols from an additional linked ELF without flashing it. Repeat for multiple ELFs.
+    #[clap(long = "symbol-file", value_name = "ELF")]
+    symbol_files: Vec<PathBuf>,
+
     /// Launch instead of just attaching. This will reset the target and allow the binary to be flashed, if provided.
     #[clap(long)]
     pub launch: bool,
@@ -206,10 +210,42 @@ pub struct Cmd {
     pub download_options: BinaryDownloadOptions,
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn accepts_multiple_symbol_files_alongside_the_primary() {
+        let cmd = Cmd::try_parse_from([
+            "debug",
+            "--symbol-file",
+            "bootloader.elf",
+            "application.elf",
+            "--symbol-file",
+            "recovery.elf",
+        ])
+        .unwrap();
+
+        assert_eq!(cmd.binary, Some(PathBuf::from("application.elf")));
+        assert_eq!(
+            cmd.symbol_files,
+            [
+                PathBuf::from("bootloader.elf"),
+                PathBuf::from("recovery.elf")
+            ]
+        );
+    }
+}
+
 impl Cmd {
     pub async fn run(self, client: RpcClient, utc_offset: UtcOffset) -> anyhow::Result<()> {
         let preattached_session = if self.launch {
             if let Some(path) = &self.binary {
+                if !self.symbol_files.is_empty() {
+                    // The CLI flashes before DAP initializes, so reject invalid symbols first.
+                    probe_rs_debug::DebugInfoSet::from_files(Some(path), &self.symbol_files)?;
+                }
                 let (_file_meta, elf_meta) = parse_metadata(path).await?;
                 let session =
                     cli::attach_probe(&client, self.common.clone(), elf_meta, false).await?;
@@ -318,7 +354,7 @@ impl Cmd {
                         core_index: self.shared.core,
                         program_binary: self.binary.clone(),
                         program_binary_data: None,
-                        symbol_files: Vec::new(),
+                        symbol_files: self.symbol_files,
                         symbol_files_data: None,
                         svd_file: None,
                         svd_file_data: None,
